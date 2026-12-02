@@ -33,7 +33,7 @@ _STATE = {}       # hooks' scratch: current staff, attention of the decoding in 
 
 def reset():
     RAW.clear()
-    RAW.update(staves=[], barLines=[], measures=None)
+    RAW.update(staves=[], barLines=[], measures=None, parts=[])
     _STATE.clear()
     _STATE.update(attention=[], crops=[], canvas=None)
 
@@ -145,6 +145,7 @@ def install(h, inference=None):
         try:
             if is_first_part and RAW.get("measures") is None:
                 RAW["measures"] = dict(count=len(measures), segments=_segments(voice))
+            RAW.setdefault("parts", []).append(dict(count=len(measures), segments=_segments(voice)))
         except Exception:
             RAW["failed"] = "measures"
         return measures
@@ -478,8 +479,9 @@ def place_staff(staff, bar_lines):
                 heads=len(columns), onsets=onsets, headsAgree=heads_agree)
 
 
-def build(raw):
-    """layout.json's content from what was heard (RAW)."""
+def build(raw, joined=None):
+    """layout.json's content from what was heard (RAW); `joined`: what pairs.join did, for a page
+    read in pairs."""
     staves_raw = raw.get("staves") or []
     meas = raw.get("measures")
     crop = raw.get("crop")
@@ -507,6 +509,36 @@ def build(raw):
             for step in g["steps"]:
                 where[(n, step)] = g
 
+    bars, aligned = bars_of(meas, staves_raw, where, band)
+    if joined is not None:
+        # a page read in pairs (pairs.py): each bar's box over every staff it was made from
+        parts = raw.get("parts") or []
+        own = {}
+        order = joined.get("planRoles", joined["roles"])
+        for r in joined["roles"]:
+            n = order.index(r)
+            if n >= len(parts):
+                return None
+            rows, ok = bars_of(parts[n], staves_raw, where, band)
+            if not ok:
+                return None
+            own[r] = rows
+        from . import pairs
+        bars = pairs.union_bars(joined, own)
+        aligned = True
+    staves = []
+    for n, (staff, plan) in enumerate(zip(staves_raw, plans)):
+        grid = staff["grid"]
+        staves.append(dict(index=n, box=band(staff, grid[0][0], grid[-1][0]),
+                           bars=[b["index"] for b in bars if n in (b.get("staves") or [b["staff"]])],
+                           barLinesSeen=plan["strokes"], barLinesInside=plan["inner"], barLinesRead=plan["wanted"],
+                           noteHeadsSeen=plan["heads"], noteHeadsRead=plan["onsets"]))
+    return dict(layout=LAYOUT_VERSION, page=dict(width=raw["upload"][0], height=raw["upload"][1]),
+                frame=dict(crop=crop, width=fw, height=fh), aligned=aligned, staves=staves, bars=bars)
+
+
+def bars_of(meas, staves_raw, where, band):
+    """One part's bars as layout.json rows, and whether its bars and their segments matched."""
     segs = list(meas["segments"])
     while len(segs) > meas["count"] and segs and segs[-1]["events"] == 0:
         segs.pop()
@@ -551,23 +583,15 @@ def build(raw):
             # the widest the bar can be: out to the note head an unsure edge lies before or after
             row["reach"] = band(staff, left["lo"] if how_a == "between" else xa,
                                 right["hi"] if how_b == "between" else xb)
-    staves = []
-    for n, (staff, plan) in enumerate(zip(staves_raw, plans)):
-        grid = staff["grid"]
-        staves.append(dict(index=n, box=band(staff, grid[0][0], grid[-1][0]),
-                           bars=[b["index"] for b in bars if b["staff"] == n],
-                           barLinesSeen=plan["strokes"], barLinesInside=plan["inner"], barLinesRead=plan["wanted"],
-                           noteHeadsSeen=plan["heads"], noteHeadsRead=plan["onsets"]))
-    return dict(layout=LAYOUT_VERSION, page=dict(width=raw["upload"][0], height=raw["upload"][1]),
-                frame=dict(crop=crop, width=fw, height=fh), aligned=aligned, staves=staves, bars=bars)
+    return bars, aligned
 
 
-def write(path, xml_path=None, version=None):
+def write(path, xml_path=None, version=None, joined=None):
     """Write layout.json for the page just read. Never raises: a page whose layout cannot be worked
     out has no layout.json, and its reading is not touched."""
     try:
         path.unlink(missing_ok=True)
-        doc = build(RAW)
+        doc = build(RAW, joined)
         if doc is None:
             return False
         if xml_path is not None:

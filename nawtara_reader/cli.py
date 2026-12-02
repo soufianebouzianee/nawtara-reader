@@ -3,7 +3,8 @@
 nawtara-reader PAGE_IMAGE PAGE_IMAGE [...] OUT_DIR
 
 Reads one page image (photo or scan of sheet music) and writes into OUT_DIR:
-  page.musicxml   the reading (homr's MusicXML; part 1 staff 1 is the melody)
+  page.musicxml   the reading (homr's MusicXML; part 1 staff 1 is the melody; a piano's two staves
+                  are one part with two staves, a song's voice is part 1 and its piano part 2)
   conf.json       per bar of part 1: lowest token probability, lowest probability of an accidental
                   sign, whether the bar adds up to the metre; "signatures": every time signature the
                   model read on part 1 (bar, staff, lower figure), the ones page.musicxml leaves out too
@@ -37,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.5.3"
+VERSION = "0.6.0"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -71,6 +72,29 @@ def in_background(fn):
 
 
 def read_page(h, image, out, xml_name):
+    """read_one, and when it fails on a page whose pairs the pair model read (--pair-models), or
+    reads not one note there, the page again by the first model alone (conf.json staves.pairModel
+    "first: pair model failed"): never an empty page where the first model reads one. The second read
+    takes the first model's readings of the staves it already read (page.FIRST_READS)."""
+    h.P.FIRST_READS.clear()
+    code, message = read_one(h, image, out, xml_name)
+    plan = h.P.PLAN[-1] if h.P.PLAN else None
+    empty = not code and b"<pitch>" not in (out / xml_name).read_bytes()
+    if (code or empty) and plan and plan.get("pairModel") == "pair":
+        if empty:
+            (out / xml_name).unlink(missing_ok=True)
+        from nawtara_reader import layout as L
+        h.P.reset()
+        L.reset()
+        h.P.PAIR_OFF = True
+        try:
+            code, message = read_one(h, image, out, xml_name)
+        finally:
+            h.P.PAIR_OFF = False
+    return code, message
+
+
+def read_one(h, image, out, xml_name):
     """One page image through homr -> OUT_DIR/xml_name. Returns (exit code, message)."""
     # homr writes next to the image it is given: hand it a link in a private folder
     work = Path(tempfile.mkdtemp(prefix=".reader-", dir=out))
@@ -88,6 +112,11 @@ def read_page(h, image, out, xml_name):
         xml = work / "page.musicxml"
         if not xml.is_file():
             return 3, "homr wrote no MusicXML"
+        if h.P.PLAN:   # a page of two-staff systems: its staves as one part (pairs.py)
+            try:
+                h.P.JOINED.append(h.P.pairs.join(xml, h.P.PLAN[-1], h.P.PART_ROWS))
+            except Exception as e:
+                return 3, f"page not read: staves not joined: {type(e).__name__}: {e}"
         shutil.move(str(xml), out / xml_name)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -99,7 +128,8 @@ def read_page(h, image, out, xml_name):
 def write_conf(P, out, xml_name, conf_name, a, models, seconds):
     """conf.json of the page just read (P holds what the reader kept of it)."""
     conf = P.MEASURES[0] if P.MEASURES else None
-    bars = P.bar_rows(out / xml_name, conf)
+    joined = P.JOINED[0] if P.JOINED else None
+    bars = P.joined_bar_rows(out / xml_name, joined) if joined else P.bar_rows(out / xml_name, conf)
     import onnxruntime
     doc = dict(
         reader="nawtara-reader", version=VERSION,
@@ -107,7 +137,8 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds):
         runtime=dict(onnxruntime=onnxruntime.__version__, threads=a.threads),
         staves=dict(mode=a.staves, read=len(P.STAFF_KEYS), keys=P.STAFF_KEYS,
                     pairs=len(P.STAFFS[0]["pairs"]) if P.STAFFS else 0,
-                    pairedByGap=len(P.STAFFS[0].get("paired_by_gap", [])) if P.STAFFS else 0),
+                    pairedByGap=len(P.STAFFS[0].get("paired_by_gap", [])) if P.STAFFS else 0,
+                    **({"groupedIgnored": P.STAFFS[0]["groupedIgnored"]} if P.STAFFS and P.STAFFS[0].get("groupedIgnored") else {})),
         aligned=bool(conf and conf["segments"] == len(bars)),
         measures=conf["measures"] if conf else len(bars),
         segments=conf["segments"] if conf else None,
@@ -116,6 +147,8 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds):
         rows=conf["rows"] if conf else None,
         seconds=seconds(),
     )
+    if joined:
+        P.joined_conf(doc, joined)
     tmp = out / (conf_name + ".tmp")
     tmp.write_text(json.dumps(doc))
     tmp.replace(out / conf_name)
@@ -144,8 +177,12 @@ def main(argv=None):
     ap.add_argument("--encoder")
     ap.add_argument("--decoder")
     ap.add_argument("--threads", type=int, default=int(os.environ.get("NAWTARA_READER_THREADS") or 2))
-    ap.add_argument("--staves", choices=("top", "merge"), default="top",
-                    help="top (default): of a joined pair of staves read the upper one; merge: homr's own")
+    ap.add_argument("--staves", choices=("pairs", "top", "merge"), default="pairs",
+                    help="pairs (default): each staff of a joined pair alone, written as one part with two "
+                         "staves; top: the upper staff of a pair alone (0.5.3); merge: homr's own (research)")
+    ap.add_argument("--pair-models", default=os.environ.get("NAWTARA_READER_PAIR_MODELS"),
+                    help="a second model folder (encoder.onnx, decoder_fused.onnx), used only for the staves "
+                         "of a braced pair, unless the page reads a quarter tone (README, \"Piano: two staves\")")
     ap.add_argument("--dump-tensors", help="research, one page only: save every staff's input tensor to this .npz")
     ap.add_argument("--verbose", action="store_true", help="keep homr's own log on stderr (it prints the reading)")
     ap.add_argument("--version", action="version", version=VERSION)
@@ -179,12 +216,21 @@ def main(argv=None):
                 (out / name).unlink(missing_ok=True)
 
     t0 = time.perf_counter()
-    models = in_background(lambda: dict(encoder=sha12(encoder), decoder=sha12(decoder)))
+    models = in_background(lambda: dict(encoder=sha12(encoder), decoder=sha12(decoder), **(
+        dict(pairEncoder=sha12(Path(a.pair_models) / "encoder.onnx"),
+             pairDecoder=sha12(Path(a.pair_models) / "decoder_fused.onnx")) if a.pair_models else {})))
     from nawtara_reader import page as P
     P.STAVES_MODE = a.staves
     h = P.setup(a.threads, a.verbose)
     dump = [] if a.dump_tensors else None
-    h.SPT.inference = P.OnnxStaff2Score(h, encoder, decoder, a.threads, dump)
+    pair = None
+    if a.pair_models:
+        pair = (Path(a.pair_models) / "encoder.onnx", Path(a.pair_models) / "decoder_fused.onnx")
+        for f in pair:
+            if not f.is_file():
+                print(f"nawtara-reader: pair model not found: {f}", file=sys.stderr)
+                return 2
+    h.SPT.inference = P.OnnxStaff2Score(h, encoder, decoder, a.threads, dump, pair)
     from nawtara_reader import layout as L   # where each bar is on the page (layout.json); listens only
     L.install(h, h.SPT.inference)
     t_load = time.perf_counter() - t0
@@ -198,7 +244,7 @@ def main(argv=None):
         if dump is not None:
             import numpy as np
             np.savez(a.dump_tensors, **{f"staff{i}": x for i, x in enumerate(dump)})
-        L.write(out / layout_name, out / xml_name, VERSION)   # never an error: no file when not worked out
+        L.write(out / layout_name, out / xml_name, VERSION, P.JOINED[0] if P.JOINED else None)   # never an error
         write_conf(P, out, xml_name, conf_name, a, models(), lambda: dict(
             total=round(time.perf_counter() - t0, 2), load=round(t_load, 2), staves=P.STAFF_SECONDS))
         return 0
@@ -215,7 +261,7 @@ def main(argv=None):
             else:
                 code, message = read_page(h, image, out, xml_name)
             if code == 0:
-                L.write(out / layout_name, out / xml_name, VERSION)
+                L.write(out / layout_name, out / xml_name, VERSION, P.JOINED[0] if P.JOINED else None)
                 # total: this page alone; load: the one load of the run, the same figure on every page
                 write_conf(P, out, xml_name, conf_name, a, models(), lambda: dict(
                     total=round(time.perf_counter() - t_page, 2), load=round(t_load, 2), staves=P.STAFF_SECONDS))

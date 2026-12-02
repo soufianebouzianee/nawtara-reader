@@ -42,8 +42,10 @@ The launcher uses `NAWTARA_READER_PYTHON` if set, otherwise `.venv/bin/python`
 beside it, otherwise `python3`.
 
 Options: `--threads N` (or `NAWTARA_READER_THREADS`; default 2) sets the threads
-of the model, the segmentation net and OpenCV. `--staves top|merge`: of a
-braced pair of staves, read the upper one (default) or use homr's own joining.
+of the model, the segmentation net and OpenCV. `--staves pairs|top|merge`: of a
+braced pair of staves, read each staff alone and write them as one part with
+two staves (default, from 0.6.0; "Piano: two staves" below), read the upper
+one alone (`top`, 0.5.3 and earlier) or use homr's own joining (`merge`).
 `--verbose` keeps homr's own log, which prints the whole reading to stderr.
 `--version`. No network is used; nothing is downloaded.
 
@@ -118,6 +120,67 @@ Written into `OUT_DIR`:
   can be) or `staff` (no edge found: `box` is the whole staff). A bar with
   nothing in it has no box. The file is not written when the layout could not
   be worked out; `page.musicxml` and `conf.json` never depend on it.
+
+## Piano: two staves (0.6.0)
+
+A page of two-staff systems (a piano, or a voice over a piano) is read one
+staff at a time: the upper and the lower staff of each braced pair are each
+given to the model alone, and `page.musicxml` holds one part named Piano with
+two staves (the right hand on staff 1, the left hand on staff 2, its voices
+numbered from 5). A voice over a piano is a part of its own, before the piano.
+
+The bars of the two staves are matched by position between their shared bar
+lines, line by line: the n-th bar of the lower staff is the n-th of the upper,
+a bar of rests or an empty bar included (only the empty bars homr's writer adds
+itself, at the head of a line or before a start-repeat, are not counted). When the two staves of a line do not hold as many bars, that line is
+not paired: its bars are those of the upper staff, the lower staff's notes are
+left out of them (its clef and key are kept), and every bar of the line says
+so in `conf.json` (`unpaired`). Nothing is paired quietly. Two staves that read
+different keys keep each its own key (`<key number="...">`) and their bars say
+`keysDiffer`. A staff of a pair that homr's staff finder missed is looked for
+where the page's other pairs put it; a line left with one staff says which is
+`missing`.
+
+In `conf.json` of such a page each row of `bars` (one per bar of part 1, its
+first staff) also has `staves`: the row of every staff of the page in that bar
+(`staff` numbered across the parts, `role` upper, lower or voice; null for a
+staff left out of it). `staves.keys` lists the key of each line of staff 1;
+`staves.byStaff` every staff's, `staves.parts` the parts and their staves,
+`staves.systems` each line's staves and bar counts. `rows` is null (the joined
+bars are in `bars`). In `layout.json` each bar's box spans every staff it was
+made from (`staves`: their indexes).
+
+A lower staff that holds no note (a lead sheet's empty staff) is left out, with
+no doubt. Two staves homr joins that are two instruments (a solo over a chorus,
+a melody over an accordion: no lower staff of the page in an F clef) are two
+parts of one staff each, the upper first, read as 0.5.3 read it
+(`staves.twoParts`). Staves joined only by their bar lines count as a pair only
+on a page that has a braced pair.
+
+`--pair-models DIR` (or `NAWTARA_READER_PAIR_MODELS`) names a second model
+folder (`encoder.onnx`, `decoder_fused.onnx`) that reads the staves of a braced
+pair (and a song's piano); every other staff is read by `--models`. It is meant
+for homr 0.7.0's own published weights, which read chords and second voices
+better than a model fine-tuned on melodies (NOTICE: where they come from;
+`tools/export_homr_onnx.py` converts them). They have no quarter tones: the
+first model reads every staff of the page's pairs, its single staves and a
+song's voice first, and a quarter tone in any of them (in a key, the first or a
+later one, or a sign) keeps the whole page on the first model
+(`NAWTARA_READER_PROBE_LOWERS=0` checks the upper staves only). Otherwise each
+bar where the first model read an accidental sign the second did not (a
+half-flat the second took for nothing) says so in its staff's row
+(`signsDiffer`), for the caller to doubt. A page the second model fails on, or
+reads with no note, is read by the first model alone, from the readings it
+already made (`staves.pairModel` "first: pair model failed"). The second model
+is loaded on the first page that sends it a staff. `conf.json` says which read the pairs
+(`staves.pairModel`) and names both model sets (`models.pairEncoder`,
+`models.pairDecoder`).
+
+From 0.6.0 every note's value counts in a part's divisions, not only each
+chord's shortest (homr wrote a backup of 0 for a longer note held in a chord in
+a finer value, and the page was lost).
+
+A page with no braced pair is read exactly as by 0.5.3.
 
 ## Reading the MusicXML
 

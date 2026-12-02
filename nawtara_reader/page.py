@@ -7,8 +7,9 @@ onnx_loop.py. homr's sources (vendor/homr) are not edited: every change is made 
   - Staff2Score.predict -> our encoder/decoder through onnxruntime, empty-context loop
   - LIFT_TO_ALTER gains qb -0.5 and q# +0.5
   - a run of keySign symbols becomes one key with <key-step>/<key-alter>
-  - where homr's cutter joins a braced/bracketed pair of staves, the model is given the upper staff
-    alone; a page of pairs where homr missed one pair is completed by spacing (split_systems)
+  - where homr's cutter joins a braced pair of staves, the model is given each staff alone, and
+    the two readings are written as one part with two staves (pairs.py, 0.6.0; before, the upper
+    staff alone); a page of pairs where homr missed one pair is completed by spacing (split_systems)
   - per measure of part 1: the lowest probability of the tokens the model chose, and the lowest
     accidental-branch probability among the notes that carry a sign
   - title OCR off (rapidocr is not installed), every download raises, no teaser image is written
@@ -29,10 +30,12 @@ from concurrent.futures import Future
 from fractions import Fraction
 from pathlib import Path
 
+from . import pairs
+
 HERE = Path(__file__).resolve().parent
 HOMR_SRC = Path(os.environ.get("NAWTARA_READER_HOMR") or HERE.parent / "vendor")
 
-STAVES_MODE = "top"   # "merge" = homr's own joining of staff pairs (research only)
+STAVES_MODE = "pairs"   # "top": a pair's upper staff alone (0.5.3); "merge": homr's own joining (research only)
 ALTER = {"b": -1, "#": 1, "qb": -0.5, "q#": 0.5, "bb": -2, "##": 2, "N": 0}
 SIGNS = frozenset(ALTER)   # lift classes that are an accidental sign (a natural included)
 
@@ -41,6 +44,15 @@ STAFFS = []       # what homr's cutter found and what was fed to the model
 MEASURES = []     # per-measure confidence rows of part 1
 SIGNATURES = []   # [rows] of the first voice: every time-signature token read (signatures_read)
 STAFF_SECONDS = []
+PLAN = []         # [plan] of a page read in pairs (pairs.plan): its systems, each staff's role
+PART_ROWS = []    # per part homr wrote, in order: its rows and the line of each (pairs.py)
+JOINED = []       # [what pairs.join did] once page.musicxml was rewritten with two staves
+STAFF_MAP = []    # [homr's staff map of the page being read] (pairs.complete)
+# the first model reads the lower staves too before the pair model is trusted with a page (a
+# quarter-tone sign in a left hand alone); NAWTARA_READER_PROBE_LOWERS=0 reads the upper staves only
+PROBE_LOWERS = os.environ.get("NAWTARA_READER_PROBE_LOWERS", "1") != "0"
+FIRST_READS = {}   # the first model's readings of a page's staves (pair cut), for a read again (cli.py)
+PAIR_OFF = False  # the page is read again by the first model alone: the pair model failed on it (cli.py)
 
 
 def setup(threads, verbose=False):
@@ -95,6 +107,23 @@ def setup(threads, verbose=False):
     import musicxml.xmlelement.xmlelement as mxl
     from homr.transformer.configs import Config
     from homr.transformer.vocabulary import EncodedSymbol
+
+    # homr counts a part's divisions from each chord's shortest value only, so a longer note held inside a
+    # chord in a finer value (a dotted half over triplet eighths) is written with a backup of 0 and the
+    # page is lost ("XMLDuration.value '0'"). 0.5.3 never met it: it came with the left hands of 0.6.0
+    # (a scanned piano page). Every note's value now counts; a page where they already
+    # did gets the same divisions, so its output is unchanged.
+    _division = G.find_division_and_time_signature_nominator
+    def find_division(voice):
+        division, nominator = _division(voice)
+        for chord in voice:
+            for s in chord.symbols:
+                if s.rhythm.startswith(("note", "rest")):
+                    f = s.get_duration().fraction
+                    if f > 0:
+                        division = division * f.denominator // math.gcd(division, f.denominator)
+        return division, nominator
+    G.find_division_and_time_signature_nominator = find_division
 
     segnet = os.environ.get("NAWTARA_READER_SEGNET")
     if segnet:
@@ -160,7 +189,7 @@ def setup(threads, verbose=False):
     _build_measures = G.build_measures
     def build_measures(args, voice, is_first_part, has_two_staves=False):
         measures = _build_measures(args, voice, is_first_part, has_two_staves)
-        if is_first_part:
+        if is_first_part or PLAN:
             segs, cur = [], []
             for s in voice:
                 r = s.rhythm
@@ -189,11 +218,18 @@ def setup(threads, verbose=False):
                     events=len(notes),
                     worst=min(((getattr(s, "conf", 2), f"{s.rhythm} {s.pitch} {s.lift}") for s in real),
                               default=(None, ""))[1],
-                    notes=[note_row(s) for s in seg if s.rhythm.startswith("note")]))
+                    notes=[note_row(s) for s in seg if s.rhythm.startswith("note")],
+                    **({"signsDiffer": sorted({x for s in seg for x in getattr(s, "signs_differ", None) or []})}
+                       if any(getattr(s, "signs_differ", None) for s in seg) else {})))
             # a trailing segment with no note may not have become a measure
             while len(rows) > len(measures) and rows and rows[-1]["events"] == 0:
                 rows.pop()
-            MEASURES.append(dict(measures=len(measures), segments=len(rows), rows=rows))
+            if is_first_part:
+                MEASURES.append(dict(measures=len(measures), segments=len(rows), rows=rows))
+            if PLAN:
+                # pairs.join: the line (staff of the voice) each bar starts on
+                PART_ROWS.append(dict(measures=len(measures), segments=len(rows), rows=rows,
+                                      lines=pairs.lines_of(segs[:len(rows)])))
         return measures
     G.build_measures = build_measures
 
@@ -227,14 +263,39 @@ def setup(threads, verbose=False):
     def split_systems(multi):
         """homr's MultiStaff list -> the list fed to the model.
 
-        A joined pair is given as its upper staff alone. When most staves of a page sit in joined
-        pairs (a page of two-staff systems), a staff left single is matched with its neighbour when
-        the gap between them is no wider than the widest gap inside a joined pair (+15%); of such a
-        matched pair the upper staff is read. Otherwise single staves are read as homr reads them."""
+        A joined pair (homr merges a braced pair of staves into one) is split again into its two
+        staves. Of a bracketed group of staves, its top staff is looked at; in mode "pairs" a group
+        of a single staff over a joined pair (a song: the voice over the piano) is a system of
+        three. When most staves of a page sit in joined pairs (a page of two-staff systems), a
+        staff left single is matched with its neighbour when the gap between them is no wider than
+        the widest gap inside a joined pair (+15%).
+
+        Mode "pairs" (0.6.0): on a page with a pair every staff of a system is fed to the model
+        alone and pairs.join writes the system's staves as one part with two staves (pairs.plan); a
+        pair whose lower staff holds no note is delivered as its upper staff alone. Where single
+        staves outnumber the pairs two to one, no pair is completed and a single staff is a melody,
+        not a pair missing a staff. Mode "top" (0.5.3): only the upper staff of each pair is read.
+        A page with no joined pair is read as before in both modes; see pairs.py."""
         mode = STAVES_MODE
-        pairs_gap, flat = [], []
+        pairs_gap, flat, grouped = [], [], 0
         for m in multi:
-            for s in m.staffs[:1] if mode == "top" else m.staffs:  # a bracketed group: its top staff
+            staves = m.staffs[:1] if mode in ("top", "pairs") else m.staffs  # a bracketed group: its top staff
+            if (mode == "pairs" and len(m.staffs) == 2 and not getattr(m.staffs[0], "_pair", None)
+                    and getattr(m.staffs[1], "_pair", None)):
+                up, lo = m.staffs[1]._pair
+                pairs_gap.append(lo.min_y - up.max_y)
+                flat.append(("song", m.staffs[0], (up, lo)))
+                continue
+            if (mode == "pairs" and len(m.staffs) == 2
+                    and not any(getattr(s, "_pair", None) for s in m.staffs)):
+                # two staves joined by their bar lines whose brace homr did not take for one (it
+                # joins only a pair its brace clearly spans): a system of two staves all the same
+                up, lo = m.staffs
+                pairs_gap.append(lo.min_y - up.max_y)
+                flat.append(("pair", up, lo))
+                grouped += 1
+                continue
+            for s in staves:
                 if getattr(s, "_pair", None):
                     up, lo = s._pair
                     pairs_gap.append(lo.min_y - up.max_y)
@@ -244,11 +305,39 @@ def setup(threads, verbose=False):
         STAFFS.append(dict(groups=[[box(x) for x in m.staffs] for m in multi],
                            pairs=[dict(upper=box(u), lower=box(l)) for k, u, l in flat if k == "pair"],
                            singles=[box(s) for k, s, _ in flat if k == "single"]))
-        if mode != "top" or not pairs_gap:
+        if grouped:
+            STAFFS[-1]["grouped"] = grouped
+            if grouped == len(pairs_gap):
+                # no staves the brace joins, no song: staves joined by their bar lines alone are a
+                # melody's lines that a volta or a long line ties together (seen on a printed melody page),
+                # not a piano; the page is read as 0.5.3 read it
+                STAFFS[-1].update(pairs=[], groupedIgnored=grouped)
+                return multi
+        if any(k == "song" for k, *_ in flat):
+            STAFFS[-1]["songs"] = [dict(voice=box(v), upper=box(p[0]), lower=box(p[1]))
+                                   for k, v, p in flat if k == "song"]
+        if mode not in ("top", "pairs") or not pairs_gap:
             return multi
         n_pair, n_single = len(pairs_gap), sum(1 for k, *_ in flat if k == "single")
         flat.sort(key=lambda t: t[1].min_y)
-        fed = []
+        fed, systems = [], []
+        if mode == "pairs" and 2 * n_pair >= n_single:
+            # a staff whose partner homr's staff finder missed (pairs.complete)
+            offsets = [lo.min_y - up.min_y for k, up, lo in flat if k == "pair"]
+            found = [s for k, a, b in flat for s in ([a] + ([b] if k == "pair" else list(b) if k == "song" else []))]
+            for i, (k, a, b) in enumerate(flat):
+                if k != "single":
+                    continue
+                if any(f[0] == "single" and 0 < abs(f[1].min_y - a.min_y) <= max(pairs_gap) * 1.15 + (a.max_y - a.min_y)
+                       for f in flat if f[1] is not a):
+                    continue   # a neighbour close enough to be its partner: the gap rule below pairs them
+                got = pairs.complete(a, offsets, STAFF_MAP[0] if STAFF_MAP else None, found, HM)
+                if got is None:
+                    continue
+                sign, staff = got
+                flat[i] = ("pair", a, staff) if sign > 0 else ("pair", staff, a)
+                found.append(staff)
+                STAFFS[-1].setdefault("completed", []).append(dict(found=box(a), added=box(staff)))
         if 2 * n_pair >= n_single:  # a page of two-staff systems: complete the pairs homr missed
             limit = max(pairs_gap) * 1.15
             i = 0
@@ -257,15 +346,130 @@ def setup(threads, verbose=False):
                 if (k == "single" and i + 1 < len(flat) and flat[i + 1][0] == "single"
                         and 0 < flat[i + 1][1].min_y - a.max_y <= limit):
                     fed.append(a)
+                    systems.append(("pair", a, flat[i + 1][1]))
                     STAFFS[-1].setdefault("paired_by_gap", []).append([box(a), box(flat[i + 1][1])])
                     i += 2
                     continue
                 fed.append(a)
+                systems.append(flat[i])
                 i += 1
+            if mode == "pairs":
+                plan = pairs.plan(systems)
+                PLAN.append(plan)
+                STAFFS[-1]["fed"] = [box(s) for s in plan["fed"]]
+                return [HM.MultiStaff([s], []) for s in plan["fed"]]
+        elif mode == "pairs":
+            # single staves outnumber the pairs: no pair is completed, but every pair's lower staff is
+            # read too; pairs.join delivers it when it holds notes, and leaves it out (no notes, a lead
+            # sheet's empty staff) otherwise
+            plan = pairs.plan(flat, pair_page=False)
+            PLAN.append(plan)
+            STAFFS[-1]["fed"] = [box(s) for s in plan["fed"]]
+            return [HM.MultiStaff([s], []) for s in plan["fed"]]
         else:
-            fed = [a for k, a, b in flat]
+            fed = [a for k, a, b in flat if k != "song"]
         STAFFS[-1]["fed"] = [box(s) for s in fed]
         return [HM.MultiStaff([s], []) for s in fed]
+
+    # ---- a page read in pairs: every staff of a system alone, in reading order --------------
+    import homr.staff_regions as SR
+    _parse_staffs = M.parse_staffs
+    def parse_staffs(debug, staffs, image, config, selected_staff=-1):
+        if not PLAN:
+            return _parse_staffs(debug, staffs, image, config=config, selected_staff=selected_staff)
+        plan = PLAN[-1]
+        regions = SR.StaffRegions(staffs)
+        pairs.half_gap_cuts(plan)   # each staff of a pair cut at half the gap to the other
+        fed = plan["fed"]
+        tokens, plan["keys"] = [None] * len(fed), [None] * len(fed)
+
+        inference = SPT.inference
+        # --pair-models (0.6.0): the staves of a braced pair are read by a second model (homr's own
+        # published weights, which read chords and second voices our model lost), every other staff by
+        # the first. The second model has no quarter tones: the first model reads the page's pair staves
+        # (and its voices and single staves) first; a quarter tone there (a key, the first or a later
+        # one, or a sign) keeps the page on the first model; else each bar where the first read an
+        # accidental the second did not is marked (pairs.sign_check: `signsDiffer`, a doubt). A page
+        # the pair model failed on is read again without it, from the first model's readings kept
+        # here (cli.py)
+        has_pair_model = getattr(inference, "pair_paths", None) is not None
+        paired = pairs.pair_staves(plan) if has_pair_model and not PAIR_OFF else set()
+        if has_pair_model and PAIR_OFF and pairs.pair_staves(plan):
+            plan["pairModel"] = "first: pair model failed"
+        done = set()
+        cut = regions   # the regions of the pair cut, the only ones whose readings are kept
+
+        def read(i, where):
+            key = (i, tuple(sorted(box(fed[i]).items())))
+            if PAIR_OFF and where is cut and key in FIRST_READS:
+                tokens[i], plan["keys"][i] = copy.deepcopy(FIRST_READS[key][0]), FIRST_READS[key][1]
+                done.add(i)
+                return
+            before = len(STAFF_KEYS)
+            inference.use_pair = i in paired
+            try:
+                tokens[i] = SP.parse_staff_image(debug, i, fed[i], image, where, config)
+            finally:
+                inference.use_pair = False
+            plan["keys"][i] = STAFF_KEYS[before] if len(STAFF_KEYS) > before else None
+            if i not in paired and where is cut and has_pair_model:
+                FIRST_READS[key] = (copy.deepcopy(tokens[i]), plan["keys"][i])
+            done.add(i)
+
+        first = {}
+        if paired:
+            plan["pairModel"] = "pair"
+            probe = pairs.quarter_tone_probe(plan, lowers=PROBE_LOWERS)
+            held, paired = paired, set()
+            for i in probe:
+                read(i, regions)          # by the first model
+            if any(pairs.quarter_tonal(tokens[i], plan["keys"][i]) for i in probe):
+                plan["pairModel"] = "first: quarter tones"
+            else:
+                paired = held
+                first = {i: tokens[i] for i in probe if i in paired}
+                done -= paired            # a probed pair staff is read again, by the pair model
+
+        # the lower staves first: a pair whose lower staff is in no F clef anywhere on the page is two
+        # instruments over each other (a solo over a chorus, a melody over an accordion), not a piano:
+        # each is its own part (pairs.two_parts) and the upper staves are cut as 0.5.3 cut them
+        lowers = pairs.lower_staves(plan)
+        for i in lowers:
+            if i not in done:
+                read(i, regions)
+        if pairs.two_parts(plan, [tokens[i] for i in lowers]):
+            plan["twoParts"] = True
+            if paired:   # two instruments are melodies: the first model reads them, as without a second
+                paired = set()
+                plan["pairModel"] = "first: two instruments"
+                for i in lowers:
+                    read(i, regions)
+            uppers = [i for i in range(len(fed)) if i not in lowers]
+            for i in uppers:
+                if hasattr(fed[i], "_pair_cut"):
+                    del fed[i]._pair_cut
+            regions = SR.StaffRegions([HM.MultiStaff([fed[i]], []) for i in uppers])
+        for i in range(len(fed)):
+            if i not in lowers and (i not in done or plan.get("twoParts")):
+                read(i, regions)
+        flagged = 0
+        for i in sorted(paired):
+            if i in first:
+                found = pairs.sign_check(first[i], tokens[i])
+                pairs.mark_sign_doubts(tokens[i], found)
+                flagged += len(found)
+        if paired:
+            plan["signsDiffer"] = flagged
+        return [remove_duplicated_symbols(voice) for voice in pairs.voices(plan, tokens, h_symbol)]
+    M.parse_staffs = parse_staffs
+    def h_symbol(name):
+        return EncodedSymbol(name)
+
+    _detect = M.detect_staff
+    def detect_staff(debug, image, *a, **k):
+        STAFF_MAP[:] = [image]   # homr's staff map, for pairs.complete
+        return _detect(debug, image, *a, **k)
+    M.detect_staff = detect_staff
 
     _find = BD.find_braces_brackets_and_grand_staff_lines
     def find(debug, staffs, brace_dot):
@@ -278,7 +482,7 @@ def setup(threads, verbose=False):
     DBG.Debug.write_teaser = lambda self, *a, **k: None
 
     return types.SimpleNamespace(M=M, G=G, SPT=SPT, Config=Config, EncodedSymbol=EncodedSymbol,
-                                 collapse_keys=collapse_keys)
+                                 collapse_keys=collapse_keys, P=sys.modules[__name__])
 
 
 def signatures_read(V, symbols, out, cleanup_tuplets=True):
@@ -357,7 +561,7 @@ def signature_rows(xml_path):
 
 def reset():
     """Forget the last page (the lists above): call before each page of a run of several."""
-    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES):
+    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP):
         kept.clear()
 
 
@@ -369,11 +573,23 @@ class OnnxStaff2Score:
     """What homr calls for each staff image (the role of homr's Staff2Score)."""
     MEAN, STD = 0.7931, 0.1738
 
-    def __init__(self, h, encoder, decoder, threads, dump=None):
+    def __init__(self, h, encoder, decoder, threads, dump=None, pair=None):
         from .onnx_loop import OnnxStaffReader
         self.h = h
         self.reader = OnnxStaffReader(encoder, decoder, h.Config(), threads)
         self.dump = dump
+        # --pair-models: a second model for the staves of a braced pair only, used while `use_pair` is
+        # set (parse_staffs above); every other staff is read by the first. Loaded on the first page
+        # that sends it a staff, so a reader that meets no piano never holds it
+        self.pair_paths, self.threads, self._pair_reader = pair, threads, None
+        self.use_pair = False
+
+    @property
+    def pair_reader(self):
+        if self._pair_reader is None and self.pair_paths:
+            from .onnx_loop import OnnxStaffReader
+            self._pair_reader = OnnxStaffReader(self.pair_paths[0], self.pair_paths[1], self.h.Config(), self.threads)
+        return self._pair_reader
 
     @classmethod
     def tensor(cls, image):
@@ -389,7 +605,8 @@ class OnnxStaff2Score:
         if self.dump is not None:
             self.dump.append(x)
         t0 = time.perf_counter()
-        symbols, probs = self.reader.predict(x)
+        reader = self.pair_reader if (self.use_pair and self.pair_reader is not None) else self.reader
+        symbols, probs = reader.predict(x)
         STAFF_SECONDS.append(round(time.perf_counter() - t0, 3))
         raw = []
         for s, (r, p, l, lifts) in zip(symbols, probs):
@@ -407,10 +624,10 @@ class OnnxStaff2Score:
 
 # ---- does each bar add up to the metre? --------
 
-def metre_fit(path, staff="1"):
-    """Per measure of part 1: (quarter length the last <time> asks for, length of the staff's
-    voice-1 notes and rests, grace and chord notes left out)."""
-    part = ET.parse(path).getroot().find("part")
+def metre_fit(path, staff="1", part_index=0):
+    """Per measure of part 1 (or of part `part_index`): (quarter length the last <time> asks for,
+    length of the staff's voice-1 notes and rests, grace and chord notes left out)."""
+    part = ET.parse(path).getroot().findall("part")[part_index]
     div, expect, out = 1, None, []
     for meas in part.findall("measure"):
         for e in meas.iter("divisions"):
@@ -427,7 +644,7 @@ def metre_fit(path, staff="1"):
                 continue
             if staff is not None and (n.findtext("staff") or "1") != staff:
                 continue
-            if (n.findtext("voice") or "1") != "1":
+            if (n.findtext("voice") or "1") != ("1" if staff in (None, "1") else str(4 * (int(staff) - 1) + 1)):
                 continue
             total += Fraction(int(n.findtext("duration") or 0), div)
         new_system = any(p.get("new-system") == "yes" for p in meas.findall("print"))
@@ -462,3 +679,81 @@ def bar_rows(xml_path, conf):
                         length=str(got), expected=None if exp is None else str(exp),
                         notes=row.get("notes")))
     return out
+
+
+# ---- a page read in pairs (pairs.py): conf.json ---------------------------------------------------
+
+def joined_bar_rows(xml_path, joined):
+    """conf.json "bars" of a page read in pairs: one row per bar of part 1, as for any page, from its
+    first staff (staff 1: the upper staff, a song's voice), and for every bar `staves`, the rows of
+    each staff of the page (`staff` numbered across the parts, `role`; null for a staff left out of
+    the bar), `unpaired` on every bar of a system whose staves did not hold as many bars, and
+    `keysDiffer` where two staves of one part read different keys."""
+    fits = {}
+    for r in joined["roles"]:
+        s = joined["staffOf"][r]
+        part_index = next(i for i, g in enumerate(joined["groups"]) if r in g)
+        within = joined["groups"][part_index].index(r) + 1
+        fits[s] = metre_fit(xml_path, str(within), part_index)
+    per_staff = pairs.staff_rows(joined, PART_ROWS, fits)
+    fit = fits[1]
+    out = []
+    for i, (exp, got, number, new_system) in enumerate(fit):
+        row = per_staff[1][i] or {}
+        e = joined["entries"][i] if i < len(joined["entries"]) else {}
+        staves = []
+        for s in sorted(per_staff):
+            r = per_staff[s][i] if i < len(per_staff[s]) else None
+            if r is not None:
+                r = dict(r, addsUp=adds_up(fits[s], i))
+            staves.append(r)
+        bar = dict(index=i, number=number, minProb=row.get("minProb"), minSignProb=row.get("minSignProb"),
+                   addsUp=adds_up(fit, i) if per_staff[1][i] is not None else None,
+                   events=row.get("events"), worst=row.get("worst"),
+                   startsStaff=i == 0 or new_system, length=str(got),
+                   expected=None if exp is None else str(exp), notes=row.get("notes"), staves=staves)
+        if e.get("unpaired"):
+            bar["unpaired"] = e["unpaired"]
+        if e.get("missing"):
+            bar["missing"] = e["missing"]
+        if e.get("keysDiffer"):
+            bar["keysDiffer"] = True
+        out.append(bar)
+    return out
+
+
+def joined_conf(doc, joined):
+    """conf.json of a page read in pairs, beside what every page has: `staves.keys` holds the key of
+    each line of staff 1 (the server's line rule reads lines of one staff), `staves.byStaff` every
+    staff's keys line by line, `staves.parts` the parts written and their staves, `staves.systems`
+    each system's staves, how many bars holding music each read, and whether they were paired.
+    `rows` and `aligned` stay those of part 1 as homr wrote it before the join (not bar for bar)."""
+    plan = PLAN[-1]
+    st = doc["staves"]
+    by_role = {r: [] for r in plan["roles"]}
+    for system in plan["systems"]:
+        for r, i in system["staves"].items():
+            by_role[r].append(plan["keys"][i] if i < len(plan["keys"]) else None)
+    first = plan["roles"][0]
+    st["keys"] = [plan["keys"][s["staves"][first]] if first in s["staves"] and s["staves"][first] < len(plan["keys"]) else None
+                  for s in plan["systems"]]
+    st["byStaff"] = {str(joined["staffOf"][r]): by_role[r] for r in plan["roles"] if r in joined["staffOf"]}
+    st["parts"] = [dict(part=f"P{i + 1}", staves=[joined["staffOf"][r] for r in g], roles=g)
+                   for i, g in enumerate(joined["groups"])]
+    st["systems"] = [dict(kind=s["kind"], staves=s["staves"], bars=s["bars"], paired=s["paired"],
+                          **({"quiet": True} if s.get("quiet") else {})) for s in joined["systems"]]
+    st["pairPage"] = plan.get("pairPage", True)
+    st["quiet"] = sum(1 for s in joined["systems"] if s.get("quiet"))
+    st["unpaired"] = sum(1 for s in joined["systems"] if not s["paired"])
+    st["groups"] = [len(g) for g in STAFFS[0]["groups"]] if STAFFS else None
+    st["pairedByBarLines"] = STAFFS[0].get("grouped", 0) if STAFFS else 0
+    st["completed"] = len(STAFFS[0].get("completed", [])) if STAFFS else 0
+    st["twoParts"] = bool(plan.get("twoParts"))
+    if plan.get("pairModel"):
+        st["pairModel"] = plan["pairModel"]   # which model read the pairs (--pair-models)
+        st["signsDiffer"] = plan.get("signsDiffer", 0)
+    doc["aligned"] = bool(doc["aligned"] and joined["aligned"]
+                          and all(p["segments"] == p["measures"] for p in PART_ROWS))
+    doc["measures"] = len(doc["bars"])
+    doc["segments"] = len(doc["bars"]) if doc["aligned"] else None
+    doc["rows"] = None   # homr's rows of part 1 are not the joined bars: `bars` and `bars[].staves` hold them
