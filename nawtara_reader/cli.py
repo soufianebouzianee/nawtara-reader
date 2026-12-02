@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -125,8 +125,10 @@ def read_one(h, image, out, xml_name):
     return 0, ""
 
 
-def write_conf(P, out, xml_name, conf_name, a, models, seconds):
-    """conf.json of the page just read (P holds what the reader kept of it)."""
+def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layout_name=None, main=None):
+    """conf.json of the page just read (P holds what the reader kept of it). With --pair-homr, a page
+    of braced pairs is first given to homr main (main_pairs.route), which may rewrite page.musicxml
+    and layout.json; conf.json is still written last."""
     conf = P.MEASURES[0] if P.MEASURES else None
     joined = P.JOINED[0] if P.JOINED else None
     bars = P.joined_bar_rows(out / xml_name, joined) if joined else P.bar_rows(out / xml_name, conf)
@@ -149,6 +151,11 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds):
     )
     if joined:
         P.joined_conf(doc, joined)
+        if main is not None:
+            from nawtara_reader import main_pairs
+            before = len(main.seconds)
+            main_pairs.route(P, main, image, out, xml_name, layout_name, doc)
+            doc["seconds"] = dict(seconds(), **({"pair": main.seconds[-1]} if len(main.seconds) > before else {}))
     tmp = out / (conf_name + ".tmp")
     tmp.write_text(json.dumps(doc))
     tmp.replace(out / conf_name)
@@ -183,6 +190,11 @@ def main(argv=None):
     ap.add_argument("--pair-models", default=os.environ.get("NAWTARA_READER_PAIR_MODELS"),
                     help="a second model folder (encoder.onnx, decoder_fused.onnx), used only for the staves "
                          "of a braced pair, unless the page reads a quarter tone (README, \"Piano: two staves\")")
+    ap.add_argument("--pair-homr", default=os.environ.get("NAWTARA_READER_PAIR_HOMR"),
+                    help="a folder holding homr's `homr/` package at its main commit with homr's own model "
+                         "files (NOTICE): a page of braced pairs with no quarter tone is read by it, in a "
+                         "second process (README, \"Piano: homr main\"). Takes the place of --pair-models; "
+                         "vendor/homr-main is used when it holds the model files and neither option is given")
     ap.add_argument("--dump-tensors", help="research, one page only: save every staff's input tensor to this .npz")
     ap.add_argument("--verbose", action="store_true", help="keep homr's own log on stderr (it prints the reading)")
     ap.add_argument("--version", action="version", version=VERSION)
@@ -216,9 +228,21 @@ def main(argv=None):
                 (out / name).unlink(missing_ok=True)
 
     t0 = time.perf_counter()
+    main_reader = None
+    from nawtara_reader import main_pairs
+    if not a.pair_homr and not a.pair_models:
+        a.pair_homr = main_pairs.default_tree()   # vendor/homr-main, when its model files are there
+    if a.pair_homr:
+        a.pair_models = None   # homr main reads the pairs: the 0.6.0 pair model is not loaded
+        pair_files = main_pairs.model_files(a.pair_homr)
+        for f in main_pairs.missing_files(a.pair_homr):
+            print(f"nawtara-reader: homr main not found: {f}", file=sys.stderr)
+            return 2
+        main_reader = main_pairs.MainReader(a.pair_homr, a.threads, a.verbose)
     models = in_background(lambda: dict(encoder=sha12(encoder), decoder=sha12(decoder), **(
         dict(pairEncoder=sha12(Path(a.pair_models) / "encoder.onnx"),
-             pairDecoder=sha12(Path(a.pair_models) / "decoder_fused.onnx")) if a.pair_models else {})))
+             pairDecoder=sha12(Path(a.pair_models) / "decoder_fused.onnx")) if a.pair_models else
+        dict(pairEncoder=sha12(pair_files[0]), pairDecoder=sha12(pair_files[1])) if a.pair_homr else {})))
     from nawtara_reader import page as P
     P.STAVES_MODE = a.staves
     h = P.setup(a.threads, a.verbose)
@@ -245,8 +269,13 @@ def main(argv=None):
             import numpy as np
             np.savez(a.dump_tensors, **{f"staff{i}": x for i, x in enumerate(dump)})
         L.write(out / layout_name, out / xml_name, VERSION, P.JOINED[0] if P.JOINED else None)   # never an error
-        write_conf(P, out, xml_name, conf_name, a, models(), lambda: dict(
-            total=round(time.perf_counter() - t0, 2), load=round(t_load, 2), staves=P.STAFF_SECONDS))
+        try:
+            write_conf(P, out, xml_name, conf_name, a, models(), lambda: dict(
+                total=round(time.perf_counter() - t0, 2), load=round(t_load, 2), staves=P.STAFF_SECONDS),
+                images[0], layout_name, main_reader)
+        finally:
+            if main_reader is not None:
+                main_reader.close()
         return 0
 
     # several pages: each on its own, a failure is written down and the run goes on
@@ -264,7 +293,8 @@ def main(argv=None):
                 L.write(out / layout_name, out / xml_name, VERSION, P.JOINED[0] if P.JOINED else None)
                 # total: this page alone; load: the one load of the run, the same figure on every page
                 write_conf(P, out, xml_name, conf_name, a, models(), lambda: dict(
-                    total=round(time.perf_counter() - t_page, 2), load=round(t_load, 2), staves=P.STAFF_SECONDS))
+                    total=round(time.perf_counter() - t_page, 2), load=round(t_load, 2), staves=P.STAFF_SECONDS),
+                    image, layout_name, main_reader)
         except Exception as e:
             code, message = 3, f"page not read: {type(e).__name__}: {e}"
         if code:
@@ -274,7 +304,11 @@ def main(argv=None):
             (out / error_name).write_text(one_line(message) + "\n")
             print(f"nawtara-reader: page {n}: {one_line(message)}", file=sys.stderr)
             if code == 4:
-                return 4
+                break
+    if main_reader is not None:
+        main_reader.close()
+    if code == 4:
+        return 4
     return 3 if failed else 0
 
 

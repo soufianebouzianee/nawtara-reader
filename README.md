@@ -8,8 +8,10 @@ tones (half-flats and half-sharps), and writes MusicXML.
 
 It is built on [homr](https://github.com/liebharc/homr) 0.7.0 (page layout,
 staff finding, dewarping, MusicXML writer), with a different staff model in
-place of homr's, run on onnxruntime. See `NOTICE` for what is homr's, what is
-ours, and the full list of run-time changes to homr.
+place of homr's, run on onnxruntime. From 0.7.0 a page of braced pairs (a
+piano) can be read by homr's `main` branch with homr's own weights, run beside
+it in a second process ("Piano: homr main" below). See `NOTICE` for what is
+homr's, what is ours, and the full list of run-time changes to homr.
 
 ## Important: the model files are not included
 
@@ -46,6 +48,8 @@ of the model, the segmentation net and OpenCV. `--staves pairs|top|merge`: of a
 braced pair of staves, read each staff alone and write them as one part with
 two staves (default, from 0.6.0; "Piano: two staves" below), read the upper
 one alone (`top`, 0.5.3 and earlier) or use homr's own joining (`merge`).
+`--pair-homr DIR` (or `NAWTARA_READER_PAIR_HOMR`): a folder holding homr main
+and its model files, for pages of braced pairs ("Piano: homr main" below).
 `--verbose` keeps homr's own log, which prints the whole reading to stderr.
 `--version`. No network is used; nothing is downloaded.
 
@@ -157,7 +161,72 @@ parts of one staff each, the upper first, read as 0.5.3 read it
 (`staves.twoParts`). Staves joined only by their bar lines count as a pair only
 on a page that has a braced pair.
 
-`--pair-models DIR` (or `NAWTARA_READER_PAIR_MODELS`) names a second model
+## Piano: homr main (0.7.0)
+
+    ./nawtara-reader --pair-homr vendor/homr-main page.jpg out/
+
+`--pair-homr DIR` (or `NAWTARA_READER_PAIR_HOMR`) names a folder that holds
+homr's `homr/` package at its `main` commit (`vendor/homr-main` in this
+repository, unedited) with homr's six model files put where homr looks for
+them (`NOTICE`, "homr main's model files"; nothing is downloaded). Without the
+option, `vendor/homr-main` is used when it holds all six files; when it does
+not, pairs are read by our model alone, or by `--pair-models` if given. A
+folder named with the option that lacks a file stops the command (exit code 2).
+
+Every page is first read by our model exactly as before. A page that has
+braced pairs, where no staff reads a quarter tone (in a key, the first or a
+later one, or a sign) and the pairs are not two instruments, is then also
+given whole to homr main, in a second process started on the first such page
+and kept for the run. homr main reads a braced pair as one image and writes
+one part with two staves itself; a voice over the piano is its own part. Its
+reading becomes `page.musicxml` (voices of the lower staff numbered from 5, as
+before), and `conf.json` says `staves.pairModel` "pair" and `staves.pairReader`
+"homr main". In that file the notes carry `<accidental>`, beams, and
+directions (dynamics, an 8va as `<octave-shift>` with the notes at their
+sounding pitch) as homr main writes them; `<alter>` is still the sounding
+alteration of every note.
+
+Our model's reading stays the yardstick. Nothing short is delivered quietly:
+
+- A quarter tone anywhere on the page keeps it on our model (`staves.pairModel`
+  "first: quarter tones"); two instruments too ("first: two instruments").
+  homr main has no quarter tones.
+- When homr main fails, gives no answer within `NAWTARA_READER_PAIR_TIMEOUT`
+  seconds (default 45), reads no note, or writes other parts, staves or
+  systems than our model found, the page is our model's reading and says
+  "first: pair model failed" (`staves.pairFailure`: why, in a few words).
+- A lower staff homr main did not read in a line where our model read one
+  (homr's staff finder lost it) is filled with our model's notes of that staff
+  when both read as many bars in the line. Those bars say `missing` (the
+  staff) and that staff's row has `readBy` "first". When the bar counts
+  differ, the staff stays empty and the bars say `missing`.
+- A line where the two read different numbers of bars says so on each of its
+  bars (`barCounts`: `pair` and `first`).
+- A bar and staff where our model read an accidental sign homr main did not
+  says `signsDiffer`, as in 0.6.0. A note homr main gave no sign, with less
+  than 0.9 for "no sign", is listed there too as its letter and a question
+  mark (`E?`): a sign may be there that homr main does not know.
+
+`conf.json` keeps its shape: per bar and staff `minProb`, `minSignProb` and
+`notes` are homr main's own (the softmax of its decoder's outputs; its rhythm
+probabilities peak near 0.9). On such a page `minSignProb` also counts a note
+homr main gave no sign when it gave "no sign" less than 0.9: a sign may be
+there (a half-flat it does not know). `barCounts` is for the record, not a
+doubt: our model miscounts dense piano bars. `staves.keys` state its keys the way our model's
+pages do, `signatures` lists the time signatures its file states (no
+probability), `staves.firstSystems` is what our model found, and `seconds.pair`
+is the time homr main took. `layout.json` holds our model's bar boxes when both
+read as many bars in every line, and is absent otherwise. `models.pairEncoder`
+and `models.pairDecoder` are the short hashes of homr main's staff model.
+
+A page with no braced pair is read exactly as by 0.6.0: the same
+`page.musicxml` and `conf.json`, byte for byte but for the version, the model
+hashes and the seconds.
+
+## The 0.6.0 pair model (optional)
+
+`--pair-models DIR` (or `NAWTARA_READER_PAIR_MODELS`), used only when
+`--pair-homr` is not given, names a second model
 folder (`encoder.onnx`, `decoder_fused.onnx`) that reads the staves of a braced
 pair (and a song's piano); every other staff is read by `--models`. It is meant
 for homr 0.7.0's own published weights, which read chords and second voices
@@ -184,9 +253,10 @@ A page with no braced pair is read exactly as by 0.5.3.
 
 ## Reading the MusicXML
 
-Every note states its sounding alteration in `<alter>`, the key's included, and
-there is no `<accidental>` element: a bare E under a key that flattens E by a
-half is a natural E. Do not apply the key signature to bare notes again. A
+Every note states its sounding alteration in `<alter>`, the key's included. A
+page our model read has no `<accidental>` element (a page homr main read has
+them, and they add nothing to `<alter>`): a bare E under a key that flattens E
+by a half is a natural E. Do not apply the key signature to bare notes again. A
 start-repeat sign closes the bar it is met in, so a staff that begins with one
 has an empty bar in front.
 

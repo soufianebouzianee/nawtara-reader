@@ -460,6 +460,8 @@ def setup(threads, verbose=False):
                 flagged += len(found)
         if paired:
             plan["signsDiffer"] = flagged
+        # --pair-homr (main_pairs.py): whether any staff of the page reads a quarter tone
+        plan["quarterTones"] = any(pairs.quarter_tonal(tokens[i], plan["keys"][i]) for i in range(len(fed)))
         return [remove_duplicated_symbols(voice) for voice in pairs.voices(plan, tokens, h_symbol)]
     M.parse_staffs = parse_staffs
     def h_symbol(name):
