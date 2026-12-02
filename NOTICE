@@ -47,11 +47,11 @@ What is not in this repository
 The staff models. No model file is published here.
 
 - Our staff model (`--models`, NAWTARA_READER_MODELS: `encoder.onnx` and
-  `decoder_fused.onnx`) reads every staff that is not in a braced pair. It was
-  fine-tuned from homr's published transformer checkpoint 396
-  (`pytorch_model_396-f6feedb42ff90087d898b0941a55d040fa6b2903`, homr 0.7.0),
-  with its vocabulary grown by the quarter-tone lifts and the key-signature
-  symbol (page.py), on our training data. It therefore derives from homr's
+  `decoder_fused.onnx`) reads every staff that is not in a braced pair. It has
+  the architecture of homr 0.7.0's transformer, with the vocabulary grown by
+  the quarter-tone lifts and the key-signature symbol (page.py). We trained it
+  ourselves on our training data, starting from timm's pretrained ConvNeXt
+  encoder as homr's own training does. It holds none of homr's transformer
   weights. Its files are ours and not published.
 - The pair model (`--pair-models`, NAWTARA_READER_PAIR_MODELS, optional) reads
   the staves of a braced pair (a piano) in 0.6.0. It is homr's checkpoint 396,
