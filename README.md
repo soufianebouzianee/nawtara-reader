@@ -161,7 +161,7 @@ parts of one staff each, the upper first, read as 0.5.3 read it
 (`staves.twoParts`). Staves joined only by their bar lines count as a pair only
 on a page that has a braced pair.
 
-## Piano: homr main (0.7.0)
+## Piano: homr main (0.7.0, checks 0.7.1)
 
     ./nawtara-reader --pair-homr vendor/homr-main page.jpg out/
 
@@ -199,7 +199,34 @@ Our model's reading stays the yardstick. Nothing short is delivered quietly:
   (homr's staff finder lost it) is filled with our model's notes of that staff
   when both read as many bars in the line. Those bars say `missing` (the
   staff) and that staff's row has `readBy` "first". When the bar counts
-  differ, the staff stays empty and the bars say `missing`.
+  differ, the bars say `missing` and the staff is a rest nobody prints there
+  (0.7.1; 0.7.0 left it empty, so every such bar was short on that staff).
+- A staff of a line that neither reading holds (the photo cuts it, or both
+  staff finders lost it) is said as 0.6.0 said it (0.7.1): the line's bars say
+  `missing`, the staff is a rest nobody prints there, and its clef, which the
+  file first states where the staff's notes begin, is stated in the first bar
+  too. A filled staff gets the clef our model read for it.
+- homr main's reading is held to three checks of its own (0.7.1). A page that
+  fails one is not delivered: it stays our model's reading and says "first:
+  pair model failed", with the reason in `pairFailure`.
+  - Clef: a staff holds notes before any clef is stated for it. Kept when the
+    clef homr main states later for that staff is the one our model read at
+    the start (homr main missed the first line's clef): the first bar then
+    states it.
+  - Hands: a pair starts with an F clef over a G clef, and is F over G where
+    both staves first hold notes (the staves were taken in pairs one staff
+    off; a first line with one staff, cut by the photo, is not that). None
+    in 233 saved readings.
+  - Time: on a page of four bars or more (`OFF_MIN_BARS`), three bars in four
+    or more (`OFF_SHARE` 0.75) do not fill the time the file states on some
+    staff (a staff's longest voice, as a MusicXML reader measures it; a short
+    first or last bar is a pickup or a closing bar; a staff with nothing in a
+    bar of a line it plays in does not fill it). homr main reads a time
+    signature's lower figure only and takes the upper one from the bars, and
+    the server restates a time that four bars in five of the upper staff
+    contradict by one same length; so when the upper staff's bars agree so
+    (`COMMON_SHARE` 0.8) the count is taken against that length instead. On
+    214 saved readings the share of such bars is 0 to 0.38.
 - A line where the two read different numbers of bars says so on each of its
   bars (`barCounts`: `pair` and `first`).
 - A bar and staff where our model read an accidental sign homr main did not
@@ -215,8 +242,9 @@ there (a half-flat it does not know). `barCounts` is for the record, not a
 doubt: our model miscounts dense piano bars. `staves.keys` state its keys the way our model's
 pages do, `signatures` lists the time signatures its file states (no
 probability), `staves.firstSystems` is what our model found, and `seconds.pair`
-is the time homr main took. `layout.json` holds our model's bar boxes when both
-read as many bars in every line, and is absent otherwise. `models.pairEncoder`
+is the time homr main took. `layout.json` holds our model's bar boxes for the
+lines both read as many bars on; the bars of a line they count differently
+have no box (0.7.0 left the file out when any line differed). `models.pairEncoder`
 and `models.pairDecoder` are the short hashes of homr main's staff model.
 
 A page with no braced pair is read exactly as by 0.6.0: the same

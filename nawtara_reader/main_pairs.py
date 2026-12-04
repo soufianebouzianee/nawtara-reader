@@ -16,11 +16,26 @@ Nothing short is delivered quietly:
   - homr main read no lower staff in a system where the first model read one (homr's staff finder
     lost it): the first model's reading of that staff is put into those bars when both read as many
     bars there, and the bars say so (`missing` names the staff, its row has readBy "first"); when the
-    bar counts differ the staff stays empty and the bars say `missing`;
+    bar counts differ the bars say `missing` and the staff is a rest nobody prints (0.7.1);
   - the two readings hold different numbers of bars in a system: its bars say `barCounts`. This is
-    for the record, not a doubt (the first model miscounts dense piano bars);
+    for the record, not a doubt (the first model miscounts dense piano bars); those bars have no box
+    in layout.json, the other lines keep the first model's (0.7.1; 0.7.0 dropped the whole layout);
   - a sign the first model read on a staff in a bar and homr main did not: `signsDiffer`, as in 0.6.0;
     a note homr main was not sure has no sign is listed there too, as "<letter>?".
+
+homr main's reading is also held to checks of its own before it is the page's (0.7.1); one that fails is
+a Mismatch, so the page stays the first model's with every bar doubted:
+  - a staff holds notes before any clef is stated for it, unless the clef it states later for that staff
+    is the one the first model read at the start (then the first bar states it);
+  - a pair starts F over G: the staves were taken in pairs one staff off;
+  - OFF_SHARE of its bars or more do not fill their time, on a page of OFF_MIN_BARS bars or more: the
+    time it states or, where COMMON_SHARE of the upper staff's bars share one other length, that length
+    (homr main reads a time signature's lower figure only and takes the upper one from the bars; the
+    server restates a time the bars contradict that way). Such a page would be graded low with no doubt
+    from the reader.
+And a staff neither reading holds in a system (the photo cuts it, both staff finders lost it) is said as
+0.6.0 said it: the system's bars say `missing`, the staff is a rest nobody prints there, and the staff's
+clef, first stated where its notes begin, is stated in the first bar too.
 """
 import copy
 import json
@@ -33,6 +48,8 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 
 from . import pairs
@@ -204,6 +221,171 @@ def _reach(measure):
     return pos
 
 
+def _lengths(measure):
+    """How far each staff's writing reaches in a measure, in divisions: {staff: reach}, over all its
+    voices (what a MusicXML reader takes as the staff's bar length). Grace notes have no length."""
+    pos, start, out = 0, 0, {}
+    for el in measure:
+        d = el.findtext("duration")
+        if d is None:
+            continue
+        d = int(d)
+        if el.tag == "backup":
+            pos -= d
+        elif el.tag == "forward":
+            pos += d
+        elif el.tag == "note" and el.find("grace") is None:
+            if el.find("chord") is None:
+                start, pos = pos, pos + d
+            s = _staff(el)
+            out[s] = max(out.get(s, 0), start + d)
+    return out
+
+
+def _silent(measure, staff, divisions):
+    """A staff with nothing in this bar gets the bar's length as rests nobody prints (pairs.join does
+    the same for a staff the first model did not find): the bar is not short on that staff."""
+    length = max(_lengths(measure).values(), default=0)
+    if not length:
+        return
+    at = len(measure)
+    for i, el in enumerate(measure):   # before the closing bar line
+        if el.tag == "barline" and el.get("location") != "left":
+            at = i
+            break
+    put, back = [], _reach(measure)
+    if back > 0:
+        b = ET.Element("backup")
+        ET.SubElement(b, "duration").text = str(back)
+        put.append(b)
+    voice = str(4 * (staff - 1) + 1)
+    for value, kind, dots in pairs.rest_values(length, divisions):
+        if not kind:
+            e = ET.Element("forward")
+            ET.SubElement(e, "duration").text = str(value)
+            ET.SubElement(e, "voice").text = voice
+            ET.SubElement(e, "staff").text = str(staff)
+        else:
+            e = ET.Element("note", {"print-object": "no"})
+            ET.SubElement(e, "rest")
+            ET.SubElement(e, "duration").text = str(value)
+            ET.SubElement(e, "voice").text = voice
+            ET.SubElement(e, "type").text = kind
+            for _ in range(dots):
+                ET.SubElement(e, "dot")
+            ET.SubElement(e, "staff").text = str(staff)
+        put.append(e)
+    for k, e in enumerate(put):
+        measure.insert(at + k, e)
+
+
+BEFORE_CLEF = ("divisions", "key", "time", "staves", "part-symbol", "instruments", "clef")
+
+
+def _state_clefs(part, staves, names, first_part=None, grafted=()):
+    """Every staff of a part that holds a note has a clef stated before it, or Mismatch. A staff whose
+    first clef comes with its first notes in a later bar (it is not on the page's first system) gets
+    that clef in the first bar too: a file whose first bar states no clef for a staff reads as one
+    with no clef at all. A staff whose notes before its first clef are all the first model's
+    (`grafted`: (bar, staff)) gets the clef the first model read for it; so does a staff whose own
+    notes come before its first clef when that clef is the one the first model read at the start
+    (homr main missed the first line's clef; the two readings agree on it). A pair that starts F
+    over G, and is F over G where both staves first hold notes, is refused: the staves were taken
+    in pairs one staff off (none in 233 saved readings)."""
+    measures = part.findall("measure")
+    clefs = lambda ms, w: ((i, c) for i, m in enumerate(ms) for c in m.findall("attributes/clef")
+                           if (c.get("number") or "1") == str(w))
+    signs = {}
+    for w in range(1, staves + 1):
+        pitched = [i for i, m in enumerate(measures) if any(n.find("pitch") is not None for n in _notes(m, w))]
+        if not pitched:
+            continue
+        at, clef = next(clefs(measures, w), (None, None))
+        if at is None or at > pitched[0]:
+            before = [i for i in pitched if at is None or i < at]
+            theirs = next(clefs(first_part.findall("measure"), w), None) if first_part is not None else None
+            same = lambda a, b: (a.findtext("sign"), a.findtext("line")) == (b.findtext("sign"), b.findtext("line"))
+            agreed = theirs is not None and clef is not None and same(theirs[1], clef)
+            if theirs is None or (not agreed and any((i, w) not in grafted for i in before)):
+                raise Mismatch(f"no clef read before the {names[w - 1]} staff's notes")
+            clef = theirs[1]
+        signs[w] = clef.findtext("sign")
+        if at == 0:
+            continue
+        attrs = measures[0].find("attributes")
+        if attrs is None:
+            attrs = ET.Element("attributes")
+            measures[0].insert(sum(1 for el in measures[0] if el.tag == "print"), attrs)
+        where = max((i + 1 for i, el in enumerate(attrs) if el.tag in BEFORE_CLEF), default=0)
+        attrs.insert(where, copy.deepcopy(clef))
+    if (signs.get(1), signs.get(2)) == ("F", "G"):
+        # a pair's hands the other way round: the staves were taken in pairs one staff off. Judged
+        # where both staves first hold notes: a first line with one staff (the photo cuts the other)
+        # is written on staff 1 whichever hand it is
+        both = next((i for i, m in enumerate(measures)
+                     if all(any(n.find("pitch") is not None for n in _notes(m, w)) for w in (1, 2))), None)
+        if both is not None:
+            there = [[c.findtext("sign") for i, c in clefs(measures, w) if i <= both][-1] for w in (1, 2)]
+            if there == ["F", "G"]:
+                raise Mismatch("its upper staff starts in an F clef and its lower in a G clef")
+
+
+OFF_SHARE, OFF_MIN_BARS = 0.75, 4
+
+
+def _off_metre(parts, staves_of, expected, line=None):
+    """(bars that do not fill their time on a staff, bars checked): a staff's reach in the bar against
+    `expected` (a length in quarters a bar, None where no time is in force), as the server measures
+    it. A short first or last bar is a pickup or a closing bar. A bar with no expected length or no
+    note at all is not checked. A staff with nothing in a bar does not fill it when the staff holds
+    notes elsewhere in the bar's line (`line`: the line of each bar); a staff a whole line lacks is
+    another matter (`missing`, or a quiet staff)."""
+    measures = [p.findall("measure") for p in parts]
+    total = len(measures[0])
+    held = {(gi, w, line[i]) for gi in range(len(parts)) for i in range(total)
+            for w in range(1, staves_of[gi] + 1) if _notes(measures[gi][i], w)} if line else set()
+    div = [1] * len(parts)
+    off = checked = 0
+    for i in range(total):
+        got, empty = [], False
+        for gi in range(len(parts)):
+            for e in measures[gi][i].iter("divisions"):
+                div[gi] = int(e.text)
+            reach = _lengths(measures[gi][i])
+            for w in range(1, staves_of[gi] + 1):
+                if reach.get(w):
+                    got.append(Fraction(reach[w], div[gi]))
+                elif line and not _notes(measures[gi][i], w) and (gi, w, line[i]) in held:
+                    empty = True
+        exp = expected[i]
+        if exp is None or not got:
+            continue
+        checked += 1
+        edge = i == 0 or i == total - 1
+        off += empty or any(g != exp and not (edge and g < exp) for g in got)
+    return off, checked
+
+
+COMMON_SHARE = 0.8
+
+
+def _common_length(part):
+    """The length, in quarters, that four in five bars of a part's upper staff share (the first and
+    the last bar aside), or None. The upper figure of homr main's time signature is its own guess
+    from the bars; where the bars agree on another length the server restates the time from them
+    (its infer_misread_metres, same share), so such a page is not one whose bars do not add up."""
+    div, lengths = 1, []
+    for m in part.findall("measure"):
+        for e in m.iter("divisions"):
+            div = int(e.text)
+        lengths.append(Fraction(_lengths(m).get(1, 0), div))
+    body = lengths[1:-1] if len(lengths) > OFF_MIN_BARS + 1 else lengths
+    if len(body) < OFF_MIN_BARS:
+        return None
+    length, count = Counter(body).most_common(1)[0]
+    return length if length > 0 and count >= COMMON_SHARE * len(body) else None
+
+
 def _graft(target, source, staff, f):
     """Put `source`'s notes of `staff` (the first model's joined bar: the staff's notes, with the
     backups and forwards between them) into `target`, durations times f."""
@@ -332,8 +514,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     bar_info = [dict() for _ in range(total)]
     mended, out_systems, differ_total = {}, [], 0
     remap = {}   # homr main's bar -> the first model's bar (layout)
-    whole = True
     differ = {}  # (bar, role) -> signs
+    silent = []  # (part, bar, staff): a staff neither reading holds there
     for k, system in enumerate(systems):
         mine = [i for i in range(total) if line[i] == k]
         mm = [i for i in mine if any(_music(m[i]) for m in measures)]
@@ -342,8 +524,6 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
         same = len(mm) == len(vm)
         if same:
             remap.update(zip(mm, vm))
-        else:
-            whole = False
         present = []
         for r in joined["roles"]:
             gi, w = where[r]
@@ -362,10 +542,17 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                     for i, j in zip(mm, vm):
                         mended.setdefault(gi, []).append((i, j, w, r))
                     present.append(r)
+                else:
+                    silent += [(gi, i, w) for i in mm]   # not mended: nothing to play, and the bars are not short
                 for i in mm:
                     bar_info[i].setdefault("missing", []).append(r)
             elif first_has:
                 raise Mismatch(f"a system's {r} staff not read")
+            elif r in (system.get("missing") or []) and len(groups[gi]) > 1:
+                # neither reading holds this staff of the system: its bars say so, as in 0.6.0
+                for i in mm:
+                    bar_info[i].setdefault("missing", []).append(r)
+                    silent.append((gi, i, w))
         if not same and system["paired"]:
             for i in mm:
                 bar_info[i]["barCounts"] = dict(pair=len(mm), first=len(vm))
@@ -395,6 +582,11 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
         for i, j, w, r in items:
             if _graft(measures[gi][i], first_measures[gi][j], w, ff):
                 grafted[(i, r)] = j
+    for gi, i, w in silent:
+        _silent(measures[gi][i], w, _divisions(parts[gi]))
+    for gi, g in enumerate(groups):
+        _state_clefs(parts[gi], len(g), g, first_parts[gi],
+                     {(i, where[r][1]) for i, r in grafted if where[r][0] == gi})
     ET.indent(tree)
 
     # conf.json rows
@@ -404,6 +596,13 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
         fits = {staff_of[r]: metre_fit(tmp, str(where[r][1]), where[r][0]) for r in joined["roles"]}
     finally:
         tmp.unlink(missing_ok=True)
+    sizes = [len(g) for g in groups]
+    off, checked = _off_metre(parts, sizes, [f[0] for f in fits[1]], line)
+    if checked >= OFF_MIN_BARS and off >= OFF_SHARE * checked:
+        common = _common_length(parts[0])
+        again = _off_metre(parts, sizes, [common] * total, line) if common is not None else None
+        if again is None or again[0] >= OFF_SHARE * again[1]:
+            raise Mismatch(f"{off} of {checked} bars do not fill the time it states")
     bars = []
     for i in range(total):
         staves = []
@@ -418,7 +617,7 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                 row = dict(base, minProb=old.get("minProb"), minSignProb=old.get("minSignProb"), events=old.get("events"),
                            worst=old.get("worst"), length=str(got), expected=None if exp is None else str(exp),
                            notes=old.get("notes"), readBy="first", addsUp=adds_up(fits[s], i))
-            elif not _notes(measures[gi][i], w):
+            elif (gi, i, w) in silent or not _notes(measures[gi][i], w):
                 row = None
             else:
                 tap = (rows[gi][i] or {}).get(str(w)) or {}
@@ -447,8 +646,10 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                 in_force = key
         keys.append(_key_token(in_force))
 
+    # the first model's boxes, for the bars of every line both read as many bars on; a line they
+    # count differently has none (its bars are not the first model's), the others keep theirs
     new_layout = None
-    if layout and whole and isinstance(layout.get("bars"), list):
+    if layout and remap and isinstance(layout.get("bars"), list):
         old = layout["bars"]
         if all(j < len(old) for j in remap.values()):
             back = {j: i for i, j in remap.items()}
