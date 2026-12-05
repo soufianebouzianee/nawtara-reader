@@ -416,18 +416,23 @@ def setup(threads, verbose=False):
                 FIRST_READS[key] = (copy.deepcopy(tokens[i]), plan["keys"][i])
             done.add(i)
 
-        first = {}
+        first, key_marks = {}, {}
         if paired:
             plan["pairModel"] = "pair"
             probe = pairs.quarter_tone_probe(plan, lowers=PROBE_LOWERS)
             held, paired = paired, set()
             for i in probe:
                 read(i, regions)          # by the first model
-            if any(pairs.quarter_tonal(tokens[i], plan["keys"][i]) for i in probe):
+            # a stray sign is not enough (pairs.QT_KEY_STAVES, QT_SIGN_BARS); below it the pair
+            # model reads, sign_check marks the bars where only the first saw a quarter-tone sign, and
+            # a quarter-tone key the first read on one staff marks every bar of its system
+            probed = [(tokens[i], plan["keys"][i]) if i in probe else (None, None) for i in range(len(fed))]
+            if pairs.quarter_tones_hold(pairs.quarter_tone_evidence([probed[i] for i in probe])):
                 plan["pairModel"] = "first: quarter tones"
             else:
                 paired = held
                 first = {i: tokens[i] for i in probe if i in paired}
+                key_marks = pairs.quarter_tone_keys(plan, probed)
                 done -= paired            # a probed pair staff is read again, by the pair model
 
         # the lower staves first: a pair whose lower staff is in no F clef anywhere on the page is two
@@ -456,12 +461,21 @@ def setup(threads, verbose=False):
         for i in sorted(paired):
             if i in first:
                 found = pairs.sign_check(first[i], tokens[i])
+                for k in range(len(pairs._bars(tokens[i])) if pairs.system_of(plan, i) in key_marks else 0):
+                    found[k] = sorted(set(found.get(k, [])) | set(key_marks[pairs.system_of(plan, i)]))
                 pairs.mark_sign_doubts(tokens[i], found)
                 flagged += len(found)
         if paired:
             plan["signsDiffer"] = flagged
-        # --pair-homr (main_pairs.py): whether any staff of the page reads a quarter tone
-        plan["quarterTones"] = any(pairs.quarter_tonal(tokens[i], plan["keys"][i]) for i in range(len(fed)))
+        # --pair-homr (main_pairs.py): whether the page's staves read enough quarter tone to keep it
+        # off homr main (pairs.quarter_tones_hold; 0.7.1 took any one). Below that, homr main reads
+        # the page and main_pairs marks the bars where only our model read a quarter tone (signsDiffer)
+        evidence = pairs.quarter_tone_evidence([(tokens[i], plan["keys"][i]) for i in range(len(fed))])
+        plan["quarterTones"] = pairs.quarter_tones_hold(evidence)
+        if evidence["keyStaves"] or evidence["signBars"]:
+            plan["quarterToneEvidence"] = evidence
+        plan["quarterToneKeys"] = {} if plan["quarterTones"] else pairs.quarter_tone_keys(
+            plan, [(tokens[i], plan["keys"][i]) for i in range(len(fed))])
         return [remove_duplicated_symbols(voice) for voice in pairs.voices(plan, tokens, h_symbol)]
     M.parse_staffs = parse_staffs
     def h_symbol(name):
@@ -751,6 +765,8 @@ def joined_conf(doc, joined):
     st["pairedByBarLines"] = STAFFS[0].get("grouped", 0) if STAFFS else 0
     st["completed"] = len(STAFFS[0].get("completed", [])) if STAFFS else 0
     st["twoParts"] = bool(plan.get("twoParts"))
+    if plan.get("quarterToneEvidence"):   # what quarter tone our model read on the page (pairs.py)
+        st["quarterToneEvidence"] = plan["quarterToneEvidence"]
     if plan.get("pairModel"):
         st["pairModel"] = plan["pairModel"]   # which model read the pairs (--pair-models)
         st["signsDiffer"] = plan.get("signsDiffer", 0)

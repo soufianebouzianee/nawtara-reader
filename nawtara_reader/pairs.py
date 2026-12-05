@@ -112,6 +112,80 @@ def quarter_tonal(tokens, key):
     return False
 
 
+# How much quarter tone moves a page of pairs off the pair model (0.7.2). Our model writes a false
+# half-sharp or half-flat now and then: one sign, in one bar, a different one on another page. Up to
+# 0.7.1 one such sign anywhere on the page kept the whole page on our model, and a piano page lost the
+# pair model's chords, voices and clef changes for it. A printed quarter-tone key stands on every staff
+# it governs, and a maqam's quarter-tone degree comes back bar after bar; a stray sign does neither.
+# Below both, the pair model reads the page, and each bar where our model alone saw a quarter tone says
+# so (`signsDiffer`, as for any sign the pair model did not read): a doubt, never a quiet loss.
+QT_KEY_STAVES = 2   # staves whose key (the first or a later one) holds a half-flat or a half-sharp
+QT_SIGN_BARS = 3    # bars holding one quarter-tone sign on one letter (any staff, any octave)
+
+
+def quarter_tone_evidence(staves):
+    """staves: [(tokens, key)] of the staves our model read (key: the staff's first key token).
+    Returns dict(keyStaves, signBars, sign): how many staves hold a quarter-tone key (the first or a
+    later one), and the most bars any one quarter-tone sign on one letter is read in (`sign`, as
+    "<letter><lift>", the one that has them; None when no sign is read). A bar is a bar of one staff:
+    the same bar on two staves counts twice."""
+    key_staves, bars = 0, {}
+    for s, (tokens, key) in enumerate(staves):
+        if (key and ".5" in key) or any((getattr(t, "rhythm", "") or "").startswith("keySignature_")
+                                        and ".5" in t.rhythm for t in tokens or []):
+            key_staves += 1
+        for b, bar in enumerate(_bars(tokens)):
+            for t in bar:
+                lift = getattr(t, "lift", None)
+                if lift in ("qb", "q#"):
+                    pitch = getattr(t, "pitch", None) or "?"
+                    bars.setdefault(f"{pitch[0]}{lift}", set()).add((s, b))
+    sign = max(sorted(bars), key=lambda k: len(bars[k])) if bars else None
+    return dict(keyStaves=key_staves, signBars=len(bars[sign]) if sign else 0, sign=sign)
+
+
+def quarter_tones_hold(evidence):
+    """Whether quarter_tone_evidence is enough to keep a page of pairs off the pair model."""
+    return evidence["keyStaves"] >= QT_KEY_STAVES or evidence["signBars"] >= QT_SIGN_BARS
+
+
+def _key_signs(token):
+    """The quarter-tone signs of a key token, as sign_check writes signs: "keySignature_B:-0.5,E:-1"
+    -> {"Bqb"}."""
+    out = set()
+    for part in (token or "").replace("keySignature_", "").split(","):
+        step, _, alter = part.partition(":")
+        if step and alter.strip() in ("-0.5", "0.5", "+0.5"):
+            out.add(f"{step.strip()[0]}{'qb' if alter.strip().startswith('-') else 'q#'}")
+    return out
+
+
+def quarter_tone_keys(plan, staves):
+    """When a page stays on the pair model although our model read a quarter-tone key (on fewer
+    staves than QT_KEY_STAVES): {system number: sorted signs of that key}, for every system holding a
+    staff whose key (the first or a later one) our model read with a half-flat or half-sharp. The pair
+    model reads no quarter tone, so every bar of those systems is doubted on every staff
+    (`signsDiffer`): a quarter-tone key the pair model read as a flat must not pass quietly.
+    staves: [(tokens, key)] by fed index."""
+    marks = {}
+    for i, (tokens, key) in enumerate(staves):
+        signs = _key_signs(key)
+        for t in tokens or []:
+            if (getattr(t, "rhythm", "") or "").startswith("keySignature_"):
+                signs |= _key_signs(t.rhythm)
+        if not signs:
+            continue
+        for number, system in enumerate(plan["systems"]):
+            if i in system["staves"].values():
+                marks.setdefault(number, set()).update(signs)
+    return {k: sorted(v) for k, v in marks.items()}
+
+
+def system_of(plan, i):
+    """The number of the system that holds fed staff i (None when none does)."""
+    return next((n for n, s in enumerate(plan["systems"]) if i in s["staves"].values()), None)
+
+
 SIGNS = ("#", "##", "b", "bb", "N", "qb", "q#")
 
 

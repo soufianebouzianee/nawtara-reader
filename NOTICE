@@ -184,7 +184,9 @@ Checked against the code.
     staves of a braced pair are read by a second model (homr's
     `Staff2Score` role, `nawtara_reader/page.py` OnnxStaff2Score, holds both),
     unless the first model, reading every staff of the page's pairs and a
-    song's voice first, finds a quarter tone in them; a page the second model
+    song's voice first, finds quarter tones in them (from 0.7.2 a quarter-
+    tone key on two staves, or one sign on one letter in three bars:
+    `nawtara_reader/pairs.py` quarter_tone_evidence); a page the second model
     fails on, or reads with no note, is read again by the first alone. `--staves top` gives the model
     the upper staff of each pair alone (0.5.3 and earlier); with `--staves
     merge` homr's own joining is used instead.
@@ -250,7 +252,7 @@ Checked against the code.
     (`nawtara_reader/border_trim.py`, installed from page.setup()).
 20. homr main for braced pairs (0.7.0, `--pair-homr`). Our model first reads
     the page as in item 7, without a pair model. When the page has braced
-    pairs, no staff of it reads a quarter tone (a key or a sign), and its
+    pairs, its staves read no more than a stray quarter tone (item 7), and its
     pairs are not two instruments, the page image is also given, whole, to
     homr main (vendor/homr-main) in a second process
     (`nawtara_reader/homr_main_driver.py`), which calls homr's own command

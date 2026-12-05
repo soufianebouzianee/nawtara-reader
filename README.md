@@ -161,7 +161,7 @@ parts of one staff each, the upper first, read as 0.5.3 read it
 (`staves.twoParts`). Staves joined only by their bar lines count as a pair only
 on a page that has a braced pair.
 
-## Piano: homr main (0.7.0, checks 0.7.1)
+## Piano: homr main (0.7.0, checks 0.7.1, quarter tones 0.7.2)
 
     ./nawtara-reader --pair-homr vendor/homr-main page.jpg out/
 
@@ -174,8 +174,8 @@ not, pairs are read by our model alone, or by `--pair-models` if given. A
 folder named with the option that lacks a file stops the command (exit code 2).
 
 Every page is first read by our model exactly as before. A page that has
-braced pairs, where no staff reads a quarter tone (in a key, the first or a
-later one, or a sign) and the pairs are not two instruments, is then also
+braced pairs, where our model reads no more than a stray quarter tone (see
+below) and the pairs are not two instruments, is then also
 given whole to homr main, in a second process started on the first such page
 and kept for the run. homr main reads a braced pair as one image and writes
 one part with two staves itself; a voice over the piano is its own part. Its
@@ -188,9 +188,19 @@ alteration of every note.
 
 Our model's reading stays the yardstick. Nothing short is delivered quietly:
 
-- A quarter tone anywhere on the page keeps it on our model (`staves.pairModel`
-  "first: quarter tones"); two instruments too ("first: two instruments").
-  homr main has no quarter tones.
+- Quarter tones keep the page on our model (`staves.pairModel` "first: quarter
+  tones"), as two instruments do ("first: two instruments"): homr main has no
+  quarter tones. From 0.7.2 that takes a quarter-tone key (the first or a
+  later one) on two staves or more, or one quarter-tone sign on one letter (a
+  half-flat on E, say, in any octave) in three bars or more, a bar of each
+  staff counted. Our model writes a false half-sharp now and then, and up to
+  0.7.1 one such sign anywhere moved a whole piano page off homr main. Below
+  that, homr main reads the page and each bar where only our model read a
+  quarter tone says so (`signsDiffer`, below); a quarter-tone key it read on
+  one staff only puts the key's signs on every bar of that staff's system.
+  `staves.quarterToneEvidence`
+  says what our model read when it read any: `keyStaves`, `signBars` and the
+  `sign` that has them.
 - When homr main fails, gives no answer within `NAWTARA_READER_PAIR_TIMEOUT`
   seconds (default 45), reads no note, or writes other parts, staves or
   systems than our model found, the page is our model's reading and says
@@ -261,8 +271,9 @@ for homr 0.7.0's own published weights, which read chords and second voices
 better than a model fine-tuned on melodies (NOTICE: where they come from;
 `tools/export_homr_onnx.py` converts them). They have no quarter tones: the
 first model reads every staff of the page's pairs, its single staves and a
-song's voice first, and a quarter tone in any of them (in a key, the first or a
-later one, or a sign) keeps the whole page on the first model
+song's voice first, and quarter tones in them (as for homr main above: a key on
+two staves, or one sign in three bars; 0.7.1 and earlier took any one) keep the
+whole page on the first model
 (`NAWTARA_READER_PROBE_LOWERS=0` checks the upper staves only). Otherwise each
 bar where the first model read an accidental sign the second did not (a
 half-flat the second took for nothing) says so in its staff's row

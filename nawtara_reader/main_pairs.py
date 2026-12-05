@@ -1,7 +1,8 @@
 """A page of braced pairs read by homr `main` in a second process (--pair-homr, 0.7.0).
 
 The first model (ours, with homr 0.7.0 in this process) reads every page as before. A page it reads as
-two-staff systems (pairs.py), with no quarter tone on any staff and not two instruments, is then also
+two-staff systems (pairs.py), with no more than a stray quarter tone (pairs.quarter_tones_hold, 0.7.2)
+and not two instruments, is then also
 given, whole, to an unedited homr `main` tree with homr's own weights (homr_main_driver.py), which
 reads a braced pair as one image and writes one part with two staves itself. Its reading is what
 page.musicxml then holds; the first model's reading stays the yardstick and the fallback:
@@ -663,6 +664,30 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                 barCounts=sum(1 for b in bars if b.get("barCounts")))
 
 
+def mark_key_doubts(bars, marks, systems):
+    """A quarter-tone key our model read on too few staves to keep the page (pairs.quarter_tone_keys:
+    {system number: signs}): every bar of those systems, on every staff it has a row for, lists the key's
+    signs in `signsDiffer`, as a sign homr main did not read (it reads no quarter tone). The systems are
+    counted by the bars' `startsStaff`; when that count is not the page's, every bar is marked. Returns
+    how many staff rows gained a mark."""
+    if not marks:
+        return 0
+    starts = [k for k, bar in enumerate(bars) if k == 0 or bar.get("startsStaff")]
+    every = sorted(set().union(*map(set, marks.values())))
+    added, number = 0, -1
+    for k, bar in enumerate(bars):
+        if k == 0 or bar.get("startsStaff"):
+            number += 1
+        signs = every if len(starts) != systems else marks.get(number)
+        if not signs:
+            continue
+        for row in bar.get("staves") or []:
+            if row:
+                row["signsDiffer"] = sorted(set(row.get("signsDiffer") or []) | set(signs))
+                added += 1
+    return added
+
+
 def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, adds_up=None):
     """After the first model read a page (doc: its conf.json): leave it, or make homr main's reading
     the page's. Returns doc."""
@@ -709,6 +734,7 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
             (out / layout_name).unlink(missing_ok=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    got["signsDiffer"] += mark_key_doubts(got["bars"], plan.get("quarterToneKeys"), len(plan["systems"]))
     doc["bars"] = got["bars"]
     doc["measures"] = len(got["bars"])
     doc["aligned"] = True

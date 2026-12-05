@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
