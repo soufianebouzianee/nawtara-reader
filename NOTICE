@@ -148,7 +148,11 @@ Checked against the code.
     sign, the lift probability is also kept on its own (`minSignProb`). They
     are only reported in conf.json.
  4. `LIFT_TO_ALTER` gains `qb` = -0.5 and `q#` = +0.5, so quarter tones are
-    written as <alter>-0.5 / <alter>0.5 in the MusicXML.
+    written as <alter>-0.5 / <alter>0.5 in the MusicXML. `DURATION_NAMES`
+    (0.7.3) also answers for a tuplet value (12, 6, ...) with the note type of
+    the plain value homr gives other notes of that value
+    (`prior_power_of_two`): a grace note read as `note_12G` lost the page in
+    0.7.2 and earlier (`KeyError: 12`).
  5. Key signatures: a run of `keySign` symbols is collapsed into one key
     signature, written as <key-step>/<key-alter> pairs; a numeric code is
     written as <fifths>; an empty one as <fifths>0. homr's `build_key` is
@@ -277,7 +281,18 @@ Checked against the code.
     and those bars are marked (`missing`, `readBy`); systems where the two
     read different numbers of bars are marked (`barCounts`); a bar and staff
     where our model read an accidental sign homr main did not, or homr main
-    was not sure a note has no sign, is marked (`signsDiffer`). When homr main fails, takes longer than
+    was not sure a note has no sign, is marked (`signsDiffer`). In such a
+    bar (0.7.3) a quarter tone our model read is written into homr main's
+    note of that letter and octave when exactly one note can take it, our
+    model gave it 0.5 or more, it is not a sign of a quarter-tone key
+    read on too few staves, and our model read such quarter tones in two
+    bars or more of the page (`quarterTonesAdded`); a tie carries it, or
+    leaves the note as homr main read it. When homr main fails, takes longer than
     NAWTARA_READER_PAIR_TIMEOUT (45 s), reads no note or a page of another
     shape, the page stays our model's and says so
-    (`staves.pairModel` "first: pair model failed").
+    (`staves.pairModel` "first: pair model failed"); from 0.7.3 its quarter
+    tones and quarter-tone keys are then written as the nearest half step
+    our model gave and marked (`signsDiffer`, `quarterTonesHeld`,
+    `quarterToneKeysHeld`). A page whose pairs' lower
+    staves our model read with no note goes to homr main too (0.7.3,
+    `staves.quietPiano`).

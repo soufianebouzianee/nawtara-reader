@@ -22,7 +22,14 @@ Nothing short is delivered quietly:
     for the record, not a doubt (the first model miscounts dense piano bars); those bars have no box
     in layout.json, the other lines keep the first model's (0.7.1; 0.7.0 dropped the whole layout);
   - a sign the first model read on a staff in a bar and homr main did not: `signsDiffer`, as in 0.6.0;
-    a note homr main was not sure has no sign is listed there too, as "<letter>?".
+    a note homr main was not sure has no sign is listed there too, as "<letter>?". In such a bar a quarter
+    tone of the first model is written into homr main's note when one note can take it
+    (quarter_tones_into, 0.7.3; the bar stays doubted);
+  - the page stays the first model's (homr main failed or was refused): its quarter tones are too few to
+    trust (else the page would not have gone to homr main), so each is written as the nearest half step
+    and its bar says `signsDiffer` (hold_back_quarter_tones, 0.7.3);
+  - a page whose pairs' lower staves the first model read empty is not a melody: it goes to homr main
+    too (_quiet_piano, 0.7.3; up to 0.7.2 it was delivered with no doubt).
 
 homr main's reading is also held to checks of its own before it is the page's (0.7.1); one that fails is
 a Mismatch, so the page stays the first model's with every bar doubted:
@@ -456,6 +463,298 @@ def _unsure_unsigned(row):
                    if n.get("lift") == "_" and n.get("pitch") and (n.get("p") or 0) < UNSIGNED_FLOOR})
 
 
+# ---- our model's quarter tones written into homr main's notes (M1, 0.7.3) ----------------------------
+#
+# homr main reads no quarter tone: up to 0.7.2 a half-sharp our model read on a page homr main reads
+# was only said (`signsDiffer`), and homr's note stayed a sharp or a natural. Where the two readings
+# agree on the note, our model's quarter tone is now written into homr main's: the note of the same
+# letter and octave, on that staff, in that bar. The bar keeps its doubt (the sign is still one homr
+# main did not read). Nothing is written where the note is not plain to find:
+#   - homr main read no note of that letter and octave there;
+#   - homr main read several, and our model read another number of them (which one is it?), unless
+#     homr read one and our model read every one of its notes of that letter and octave with that sign;
+#   - homr main read the note the other way (a flat where our model read a half-sharp) or doubled;
+#   - our model gave the quarter tone less than QT_MIN_P (it was not even sure of it), or the
+#     quarter tone is one of a quarter-tone key our model read on too few staves to keep the page
+#     (pairs.quarter_tone_keys: that key is doubted on every bar of its system, mark_key_doubts).
+#     On the quarter-tone set a real one rarely is (p >= 0.5: 60 of 61 on renders, 54 of 56 on photos);
+#   - the page holds our model's quarter tones (each at QT_MIN_P or more) in fewer than QT_PAGE_BARS
+#     bars, a bar of each staff counted. A Western page's stray sign is a single one: replayed on the
+#     gate's stored readings, every v7 stray and 7 of v8's 8 that M1 would write are single. On the
+#     quarter-tone set, whose generated pages print as few as one, this keeps 41 of the 61 quarter tones
+#     M1 gets right on renders and 35 of 56 on photos (reader-073/strays); the rest stay doubted;
+#   - the note is tied on from the bar before (its pitch is that note's), or its tie runs out of the
+#     bar: the whole tie would not sound one pitch. A note tied within the bar takes its partners along.
+# An error inside M1 leaves homr main's bar as it was (the doubts stay).
+# homr's sharp under our half-sharp (and its flat under our half-flat) becomes the quarter step; so
+# does its natural. Both models read a note's sounding alteration (the key's and the bar's included),
+# so homr's notes are matched to ours one for one, in the order they sound.
+QT_ALTER = {"q#": 0.5, "qb": -0.5}
+QT_MIN_P = 0.5
+QT_PAGE_BARS = 2
+ACCIDENTAL = {0: "natural", 1: "sharp", -1: "flat", 2: "double-sharp", -2: "flat-flat",
+              0.5: "quarter-sharp", -0.5: "quarter-flat"}
+BEFORE_ACCIDENTAL = ("grace", "cue", "chord", "pitch", "unpitched", "rest", "tie", "duration", "instrument",
+                     "footnote", "level", "voice", "type", "dot")
+
+
+def _alter(note):
+    try:
+        return float(note.findtext("pitch/alter") or 0)
+    except ValueError:
+        return None
+
+
+def _ties(note):
+    """The tie types of a note: <tie> (homr main) and <notations><tied> (both writers)."""
+    return {t.get("type") for t in note.findall("tie")} | {t.get("type") for t in note.findall("notations/tied")}
+
+
+def _tie_chain(notes, k):
+    """notes[k] and the notes tied on from it, among one letter and octave of a staff in sounding
+    order: [k, ...]. None when its tie runs past the last of them (out of the bar)."""
+    chain = [k]
+    while "start" in _ties(notes[chain[-1]]):
+        nxt = next((j for j in range(chain[-1] + 1, len(notes)) if "stop" in _ties(notes[j])), None)
+        if nxt is None:
+            return None
+        chain.append(nxt)
+    return chain
+
+
+def _timed(measure):
+    """Every <note> of a measure with the time it starts at (divisions from the bar's start): a chord
+    note starts with the note before it, a grace note takes no time."""
+    pos, start, out = 0, 0, []
+    for el in measure:
+        d = el.findtext("duration")
+        if el.tag == "backup" and d is not None:
+            pos -= int(d)
+        elif el.tag == "forward" and d is not None:
+            pos += int(d)
+        elif el.tag == "note":
+            if el.find("chord") is None:
+                start = pos
+            out.append((el, start))
+            if el.find("chord") is None and el.find("grace") is None and d is not None:
+                pos += int(d)
+    return out
+
+
+def _sounding(measure, staff, step, octave):
+    """A staff's notes of one letter and octave in a bar, in the order they sound (a grace note before
+    the note it leads to)."""
+    got = [(n, t, k) for k, (n, t) in enumerate(_timed(measure))
+           if _staff(n) == staff and n.findtext("pitch/step") == step and n.findtext("pitch/octave") == octave]
+    return [n for n, _t, _k in sorted(got, key=lambda x: (x[1], x[0].find("grace") is None, x[2]))]
+
+
+def _key_alters(measures, upto):
+    """{letter: alteration} of the key in force at bar `upto` (homr main writes <fifths>)."""
+    fifths = 0
+    for m in measures[:upto + 1]:
+        for k in m.findall("attributes/key"):
+            try:
+                fifths = int(k.findtext("fifths"))
+            except (TypeError, ValueError):
+                pass
+    if fifths > 0:
+        return dict.fromkeys(FIFTHS_SHARP[:fifths], 1)
+    return dict.fromkeys(FIFTHS_FLAT[:-fifths], -1) if fifths < 0 else {}
+
+
+def _set_alter(note, alter):
+    pitch = note.find("pitch")
+    el = pitch.find("alter")
+    if el is None:
+        el = ET.Element("alter")
+        pitch.insert(1 if pitch.find("step") is not None else 0, el)
+    el.text = str(alter)
+
+
+def _respell(measure, staff, step, octave, key):
+    """The printed signs of one letter and octave on a staff in a bar, from the notes' alterations,
+    as homr main prints them (homr.music_xml.accidentals: a sign holds to the bar's end; a tied note's
+    continuation and the second voice's note at the same time print none)."""
+    active, printed = key.get(step, 0), set()
+    start = {id(n): t for n, t in _timed(measure)}
+    for n in _sounding(measure, staff, step, octave):
+        if "stop" in _ties(n):
+            continue
+        alter = _alter(n)
+        if alter is not None and alter not in ACCIDENTAL:
+            alter = None
+        if alter is None:   # an alteration it cannot name: its sign is left as it is
+            continue
+        old = n.find("accidental")
+        at = start[id(n)]
+        if alter != active and (n.find("grace") is not None or (at, alter) not in printed):
+            if old is None:
+                old = ET.Element("accidental")
+                n.insert(max((i + 1 for i, el in enumerate(n) if el.tag in BEFORE_ACCIDENTAL), default=0), old)
+            old.text = ACCIDENTAL[alter]
+            if n.find("grace") is None:
+                printed.add((at, alter))
+        elif old is not None:
+            n.remove(old)
+        active = alter
+
+
+def quarter_tones_into(measure, staff, first_row, key, skip=()):
+    """M1: our model's quarter tones of one bar of one staff (`first_row`: its conf row of that staff
+    and bar, notes in reading order) written into homr main's notes of that bar (`measure`, staff
+    number `staff` in it; `key`: {letter: alteration} in force). A quarter tone our model gave less
+    than QT_MIN_P, or whose sign is in `skip` (a quarter-tone key's signs), is not written. Returns
+    the signs written ("<letter><lift>"), sorted; the measure is changed in place."""
+    def lift_of(n):
+        lift, p = n.get("lift"), n.get("p")
+        if lift in QT_ALTER and ((p is not None and p < QT_MIN_P) or f"{n['pitch'][0]}{lift}" in skip):
+            return "unsure"   # counts as a note of ours, is not written
+        return lift
+    ours = [(n.get("pitch"), lift_of(n)) for n in (first_row or {}).get("notes") or [] if n.get("pitch")]
+    places = sorted({(p[0], p[1:]) for p, lift in ours if lift in QT_ALTER})
+    written = set()
+    for step, octave in places:
+        mine = [lift for p, lift in ours if p == f"{step}{octave}"]
+        theirs = _sounding(measure, staff, step, octave)
+        if not theirs:
+            continue
+        if len(mine) == len(theirs):
+            plan = {k: lift for k, lift in enumerate(mine) if lift in QT_ALTER}
+        elif len(theirs) == 1 and len(set(mine)) == 1:
+            plan = {0: mine[0]}
+        else:
+            continue   # two candidates: which of homr's notes is ours?
+        allowed = lambda a, q: a is not None and (a == 0 or a == math.copysign(1, q))
+        if not all(allowed(_alter(theirs[k]), QT_ALTER[lift]) for k, lift in plan.items()):
+            continue   # homr read it the other way, or doubled
+        if any("stop" in _ties(theirs[k]) for k in plan):
+            continue   # tied on from the bar before: that note decides its pitch
+        chains = {k: _tie_chain(theirs, k) for k in plan}
+        if any(c is None for c in chains.values()):
+            continue   # its tie runs out of the bar
+        tied = {j for c in chains.values() for j in c[1:]}
+        if any(_alter(theirs[j]) is None or not allowed(_alter(theirs[j]), QT_ALTER[lift])
+               for k, lift in plan.items() for j in chains[k][1:]):
+            continue   # a tied partner homr read the other way
+        if any(j in plan and plan[j] != plan[k] for k in plan for j in chains[k][1:]):
+            continue
+        for k, lift in plan.items():
+            for j in chains[k]:
+                _set_alter(theirs[j], QT_ALTER[lift])
+            written.add(f"{step}{lift}")
+        _respell(measure, staff, step, octave, key)
+    return sorted(written)
+
+
+# ---- a page homr main failed on: our model's quarter tones held back (0.7.3) ------------------------
+#
+# Such a page stays our model's ("first: pair model failed"). Up to 0.7.2 its quarter tones went out
+# as our model wrote them, although they were too few to keep the page off homr main
+# (pairs.quarter_tones_hold): a stray half-flat was delivered as a half-flat. They are now treated as
+# on a page homr main reads: the note is written with our model's best reading that is no quarter
+# tone (the next lift it gave the note, else the half step the same way), and the bar says
+# `signsDiffer` on that staff, a doubt.
+HELD_ALTER = {"_": None, "N": 0, "#": 1, "##": 2, "b": -1, "bb": -2}
+
+
+def _held_lift(row_note, lift):
+    alts = (row_note or {}).get("alts") or {}
+    other = [(p, k) for k, p in alts.items() if k in HELD_ALTER and isinstance(p, (int, float))]
+    return max(other)[1] if other else ("#" if lift == "q#" else "b")
+
+
+def _tied_on(measures, i, note, staff):
+    """The notes tied on from `note` (bar i of `measures`, its staff), across bar lines: same letter and
+    octave, the next one with a tie stop each time."""
+    out, cur, at = [], note, i
+    key = (note.findtext("pitch/step"), note.findtext("pitch/octave"))
+    while "start" in _ties(cur):
+        seen, nxt = False, None
+        for j in range(at, min(at + 2, len(measures))):
+            for n in _sounding(measures[j], staff, *key):
+                if j == at and not seen:
+                    seen = n is cur
+                    continue
+                if "stop" in _ties(n):
+                    nxt, at = n, j
+                    break
+            if nxt is not None:
+                break
+        if nxt is None:
+            break
+        out.append(nxt)
+        cur = nxt
+    return out
+
+
+def hold_back_keys(tree):
+    """A quarter-tone key our model wrote (<key-alter> +-0.5) on a page whose quarter tones are too few:
+    each such alteration written as the half step the same way. Returns how many."""
+    held = 0
+    for el in tree.getroot().iter("key-alter"):
+        try:
+            a = float(el.text)
+        except (TypeError, ValueError):
+            continue
+        if a in (0.5, -0.5):
+            el.text = str(int(math.copysign(1, a)))
+            held += 1
+    return held
+
+
+def hold_back_quarter_tones(xml_path, joined, bars):
+    """On a page that stays our model's although its quarter tones are too few: every quarter tone of
+    page.musicxml (`xml_path`, rewritten) written as our model's best reading that is none (the notes
+    tied on from it the same), the sign added to its bar's `signsDiffer` on that staff (`bars`:
+    conf.json bars, changed in place), and a quarter-tone key written as the half step the same way.
+    `joined`: pairs.join's record (which part and staff each role is). Returns (notes, keys) held."""
+    tree = ET.parse(xml_path)
+    parts = tree.getroot().findall("part")
+    where = {(gi, w): joined["staffOf"][r] for gi, g in enumerate(joined["groups"]) for w, r in enumerate(g, 1)}
+    held, done = 0, set()
+    for gi, part in enumerate(parts):
+        measures = part.findall("measure")
+        for i, measure in enumerate(measures):
+            bar = bars[i] if i < len(bars) else None
+            for w in sorted({_staff(n) for n in measure.findall("note")}):
+                pitched = [n for n in _notes(measure, w) if n.find("pitch") is not None]
+                qt = [k for k, n in enumerate(pitched) if _alter(n) in (0.5, -0.5) and id(n) not in done]
+                if not qt:
+                    continue
+                s = where.get((gi, w))
+                rows = (bar or {}).get("staves") or []
+                row = rows[s - 1] if s is not None and 0 < s <= len(rows) else None
+                notes = (row or {}).get("notes") or []
+                same = [f"{n.findtext('pitch/step')}{n.findtext('pitch/octave')}" for n in pitched] == \
+                       [x.get("pitch") for x in notes]
+                signs = set()
+                for k in qt:
+                    n = pitched[k]
+                    lift = "q#" if _alter(n) > 0 else "qb"
+                    new = HELD_ALTER[_held_lift(notes[k] if same else None, lift)]
+                    for t in [n] + _tied_on(measures, i, n, w):
+                        el = t.find("pitch/alter")
+                        if new is None:
+                            if el is not None:
+                                t.find("pitch").remove(el)
+                        else:
+                            _set_alter(t, new)
+                        done.add(id(t))
+                    signs.add(f"{n.findtext('pitch/step')}{lift}")
+                    held += 1
+                if row is not None:
+                    row["signsDiffer"] = sorted(set(row.get("signsDiffer") or []) | signs)
+                    row["quarterTonesHeld"] = sorted(signs)
+    keys = hold_back_keys(tree)
+    if held or keys:
+        ET.indent(tree)
+        tmp = Path(str(xml_path) + ".tmp")
+        tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+        tmp.replace(xml_path)
+    return held, keys
+
+
 FIFTHS_FLAT, FIFTHS_SHARP = "BEADGCF", "FCGDAEB"
 
 
@@ -471,7 +770,7 @@ def _key_token(key):
     return "keySignature_" + ",".join(signs)
 
 
-def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, layout=None):
+def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, layout=None, quarter_tone_keys=None):
     """homr main's reading checked against the first model's and made the page's.
 
     first_xml: the first model's page.musicxml (joined); joined: pairs.join's record of it;
@@ -516,6 +815,7 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     mended, out_systems, differ_total = {}, [], 0
     remap = {}   # homr main's bar -> the first model's bar (layout)
     differ = {}  # (bar, role) -> signs
+    qt_jobs = []  # (part, bar, staff, role, the first model's row there): M1
     silent = []  # (part, bar, staff): a staff neither reading holds there
     for k, system in enumerate(systems):
         mine = [i for i in range(total) if line[i] == k]
@@ -569,11 +869,14 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             a = [next((row for row in (first_bars[j].get("staves") or []) if row and row.get("staff") == s), None)
                  for j in vm if j < len(first_bars)]
             b = [(rows[gi][i] or {}).get(str(w)) for i in mm]
-            for i, found, row in zip(mm, _signs_differ(a, b), b):
+            for n, (i, found, row) in enumerate(zip(mm, _signs_differ(a, b), b)):
                 found = found + _unsure_unsigned(row)
                 if found:
                     differ[(i, r)] = found
                     differ_total += 1
+                    # M1: bar for bar only (a staff compared whole has no bar to write into)
+                    if len(a) == len(b) and a[n] and any(x[1:] in QT_ALTER for x in found):
+                        qt_jobs.append((gi, i, w, r, a[n]))
 
     # the first model's staff where homr main read none
     grafted = {}
@@ -585,6 +888,25 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                 grafted[(i, r)] = j
     for gi, i, w in silent:
         _silent(measures[gi][i], w, _divisions(parts[gi]))
+    # our model's quarter tones into homr main's notes (M1); the bars keep `signsDiffer`
+    added, m1_failed = {}, 0
+    key_signs = set().union(*map(set, (quarter_tone_keys or {}).values()))
+    qt_bars = {(j, row.get("staff")) for j, b in enumerate(first_bars) for row in (b.get("staves") or []) if row
+               for n in row.get("notes") or [] if n.get("lift") in QT_ALTER and (n.get("p") is None or n["p"] >= QT_MIN_P)
+               and f"{(n.get('pitch') or '?')[0]}{n['lift']}" not in key_signs}
+    for gi, i, w, r, first_row in (qt_jobs if len(qt_bars) >= QT_PAGE_BARS else []):
+        m = measures[gi][i]
+        before = copy.deepcopy(m)
+        try:
+            got = quarter_tones_into(m, w, first_row, _key_alters(measures[gi], i), key_signs)
+        except Exception:   # M1 is an extra: homr main's bar as it was, its doubts kept
+            m[:] = list(before)
+            m.attrib.clear()
+            m.attrib.update(before.attrib)
+            m1_failed += 1
+            continue
+        if got:
+            added[(i, r)] = got
     for gi, g in enumerate(groups):
         _state_clefs(parts[gi], len(g), g, first_parts[gi],
                      {(i, where[r][1]) for i, r in grafted if where[r][0] == gi})
@@ -627,6 +949,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                            notes=tap.get("notes"), addsUp=adds_up(fits[s], i))
                 if (i, r) in differ:
                     row["signsDiffer"] = differ[(i, r)]
+                if (i, r) in added:
+                    row["quarterTonesAdded"] = added[(i, r)]
             staves.append(row)
         top = staves[0] or {}
         exp, got, number, new_system = fits[1][i]
@@ -661,7 +985,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             new_layout = dict(layout, bars=new_bars, staves=new_staves, aligned=True)
     return dict(tree=tree, bars=bars, keys=keys, systems=out_systems, layout=new_layout, signsDiffer=differ_total,
                 mended=len(grafted), missing=sum(1 for b in bars if b.get("missing")),
-                barCounts=sum(1 for b in bars if b.get("barCounts")))
+                barCounts=sum(1 for b in bars if b.get("barCounts")),
+                quarterTonesAdded=sum(len(v) for v in added.values()), quarterTonesFailed=m1_failed)
 
 
 def mark_key_doubts(bars, marks, systems):
@@ -688,6 +1013,53 @@ def mark_key_doubts(bars, marks, systems):
     return added
 
 
+def _quiet_piano(plan, joined):
+    """A page of piano pairs whose every lower staff our model read as holding no note (pairs.join
+    then writes it as a melody, its upper staves alone). Up to 0.7.2 such a page skipped homr main
+    and said nothing: a left hand our model lost went quietly, and a printed empty left hand (the
+    right hand in two voices over it) was read by our model alone, wrong and not doubted (OLiMPiC
+    6482032-p21-s3, v8b). homr main now reads it as any page of pairs (0.7.3): what it reads on the
+    lower staves is the page's, and a page it fails on stays our model's, every bar doubted. Not a
+    song's piano, not two instruments, not a page of single staves with a pair among them."""
+    return (plan.get("pairPage", True) and "voice" not in plan["roles"] and not plan.get("twoParts")
+            and any(s.get("kind") == "pair" and s.get("quiet") for s in joined["systems"]))
+
+
+def _with_lower(joined):
+    """pairs.join's record of a quiet piano page with its lower staff given back: one part of two
+    staves, as homr main writes it (the systems still say our model read no lower staff)."""
+    return dict(joined, roles=["upper", "lower"], groups=[["upper", "lower"]], staffOf={"upper": 1, "lower": 2})
+
+
+def _failed(doc, joined, xml_path, why, plan=None):
+    """The page stays the first model's: every bar of it doubted (the server's pair_model_failed), and
+    its quarter tones, too few to keep it off homr main, held back as on a page homr main reads
+    (hold_back_quarter_tones), its quarter-tone key too; that key's signs go on its systems' bars
+    (mark_key_doubts), as on a page homr main reads."""
+    st = doc["staves"]
+    st["pairModel"], st["signsDiffer"] = FAILED, 0
+    st["pairFailure"] = why
+    plan = plan or {}
+    if plan.get("quarterToneKeys"):
+        mark_key_doubts(doc["bars"], plan["quarterToneKeys"], len(plan.get("systems") or []))
+    try:
+        held, keys = hold_back_quarter_tones(xml_path, joined, doc["bars"])
+        if keys:
+            st["quarterToneKeysHeld"] = keys
+    except Exception as e:   # the page as the first model wrote it, its quarter tones doubted
+        held = 0
+        st["quarterTonesHeldFailed"] = type(e).__name__
+        for bar in doc["bars"]:
+            for row in bar.get("staves") or []:
+                signs = {f"{(n.get('pitch') or '?')[0]}{n.get('lift')}" for n in (row or {}).get("notes") or []
+                         if n.get("lift") in QT_ALTER}
+                if signs:
+                    row["signsDiffer"] = sorted(set(row.get("signsDiffer") or []) | signs)
+    if held:
+        st["quarterTonesHeld"] = held
+    return doc
+
+
 def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, adds_up=None):
     """After the first model read a page (doc: its conf.json): leave it, or make homr main's reading
     the page's. Returns doc."""
@@ -702,8 +1074,11 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     if plan.get("twoParts"):
         st["pairModel"], st["signsDiffer"] = "first: two instruments", 0
         return doc
+    quiet_piano = False
     if not any(len(g) == 2 for g in joined["groups"]):
-        return doc   # no lower staff holds a note: a melody, read as one
+        if not _quiet_piano(plan, joined):
+            return doc   # no lower staff holds a note: a melody, read as one
+        joined, quiet_piano = _with_lower(joined), True
     out = Path(out)
     work = Path(tempfile.mkdtemp(prefix=".reader-main-", dir=out))
     try:
@@ -714,15 +1089,11 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
             except (OSError, ValueError):
                 layout = None
             got = build(out / xml_name, joined, doc["bars"], main_xml, taps,
-                        metre_fit or P.metre_fit, adds_up or P.adds_up, layout)
+                        metre_fit or P.metre_fit, adds_up or P.adds_up, layout, plan.get("quarterToneKeys"))
         except (MainFailed, Mismatch) as e:
-            st["pairModel"], st["signsDiffer"] = FAILED, 0
-            st["pairFailure"] = " ".join(str(e).split())[:200]
-            return doc
+            return _failed(doc, joined, out / xml_name, " ".join(str(e).split())[:200], plan)
         except Exception as e:   # never lose a page the first model read
-            st["pairModel"], st["signsDiffer"] = FAILED, 0
-            st["pairFailure"] = f"{type(e).__name__}"
-            return doc
+            return _failed(doc, joined, out / xml_name, f"{type(e).__name__}", plan)
         tmp = out / (xml_name + ".tmp")
         got["tree"].write(tmp, encoding="UTF-8", xml_declaration=True)
         tmp.replace(out / xml_name)
@@ -745,6 +1116,9 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
         doc["signatures"] = None
     st["keys"] = got["keys"]
     st["byStaff"] = {str(s): list(got["keys"]) for s in sorted(joined["staffOf"].values())}
+    if quiet_piano:   # homr main's part: the piano's two staves, the lower as homr main read it
+        st["parts"] = [dict(part="P1", staves=[1, 2], roles=["upper", "lower"])]
+        st["quietPiano"] = True
     st["firstSystems"] = st.get("systems")
     st["systems"] = got["systems"]
     st["unpaired"] = 0
@@ -754,6 +1128,9 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     st["mended"] = got["mended"]
     st["missing"] = got["missing"]
     st["barCounts"] = got["barCounts"]
+    st["quarterTonesAdded"] = got["quarterTonesAdded"]
+    if got["quarterTonesFailed"]:
+        st["quarterTonesFailed"] = got["quarterTonesFailed"]
     return doc
 
 

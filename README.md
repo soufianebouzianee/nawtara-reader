@@ -161,7 +161,7 @@ parts of one staff each, the upper first, read as 0.5.3 read it
 (`staves.twoParts`). Staves joined only by their bar lines count as a pair only
 on a page that has a braced pair.
 
-## Piano: homr main (0.7.0, checks 0.7.1, quarter tones 0.7.2)
+## Piano: homr main (0.7.0, checks 0.7.1, quarter tones 0.7.2 and 0.7.3)
 
     ./nawtara-reader --pair-homr vendor/homr-main page.jpg out/
 
@@ -201,10 +201,44 @@ Our model's reading stays the yardstick. Nothing short is delivered quietly:
   `staves.quarterToneEvidence`
   says what our model read when it read any: `keyStaves`, `signBars` and the
   `sign` that has them.
+- In such a bar (0.7.3) our model's quarter tone is also written into homr
+  main's note when one note can take it: a note of that letter and octave on
+  that staff in that bar, as many as our model read there (or a single one,
+  where every note of ours of that letter has the sign), with no sign or a
+  sign the same way (homr main reads a half-sharp as a sharp now and then).
+  Its `<alter>` becomes 0.5 or -0.5 and its `<accidental>` quarter-sharp or
+  quarter-flat, and the later signs of that letter in the bar are set again
+  as homr main sets them. The bar still says `signsDiffer`; its row says
+  `quarterTonesAdded` and `staves.quarterTonesAdded` counts them. Where homr
+  main read no such note, two that could take it, or one with a sign the
+  other way, nothing is written; nor where our model gave the quarter tone
+  less than 0.5, or read it in a quarter-tone key on too few staves to keep
+  the page (that key already doubts every bar of its line). Nothing is
+  written on a page where our model read such a quarter tone (0.5 or more,
+  not a weak key's sign) in fewer than two bars, a bar of each staff
+  counted: a lone false half-sharp on a Western page stays a doubt. A note
+  tied on from the bar before, or tied out of the bar, is left; a note tied
+  on within the bar takes the same alteration, and when homr main read the
+  tied note the other way nothing is written. Should writing fail, the bar
+  is left as homr main read it, with its doubts (`staves.quarterTonesFailed`
+  counts such bars).
 - When homr main fails, gives no answer within `NAWTARA_READER_PAIR_TIMEOUT`
   seconds (default 45), reads no note, or writes other parts, staves or
   systems than our model found, the page is our model's reading and says
   "first: pair model failed" (`staves.pairFailure`: why, in a few words).
+  From 0.7.3 that reading delivers none of the quarter tones our model read
+  (they were too few to keep the page on our model): each is written as the
+  half step our model gave next most, or a sharp for a half-sharp and a flat
+  for a half-flat, and its bar and staff says `signsDiffer` with the sign
+  (`staves.quarterTonesHeld`: how many). A note tied to it takes the same
+  half step. A quarter-tone key in that reading becomes the half-step key
+  the same way, and its line's bars say the key's signs as above
+  (`staves.quarterToneKeysHeld`: how many keys).
+- A page of braced pairs whose lower staves hold no note in our model's
+  reading (the left hand rests on the page, or our model lost it) was read
+  as a melody up to 0.7.2, with no doubt. From 0.7.3 it goes to homr main as
+  any piano page does (`staves.quietPiano`); when homr main fails, it is
+  "first: pair model failed" as above.
 - A lower staff homr main did not read in a line where our model read one
   (homr's staff finder lost it) is filled with our model's notes of that staff
   when both read as many bars in the line. Those bars say `missing` (the
@@ -287,6 +321,10 @@ is loaded on the first page that sends it a staff. `conf.json` says which read t
 From 0.6.0 every note's value counts in a part's divisions, not only each
 chord's shortest (homr wrote a backup of 0 for a longer note held in a chord in
 a finer value, and the page was lost).
+
+From 0.7.3 a grace note read in a tuplet value (a grace in a triplet) gets the
+note type homr gives the other notes of that value; 0.7.2 lost the page to it
+(`page not read: KeyError`).
 
 A page with no braced pair is read exactly as by 0.5.3.
 

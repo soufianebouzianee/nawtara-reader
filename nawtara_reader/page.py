@@ -5,7 +5,7 @@ onnx_loop.py. homr's sources (vendor/homr) are not edited: every change is made 
 
   - vocabulary: lifts qb and q#, rhythm token keySign (must be patched before homr.transformer.configs)
   - Staff2Score.predict -> our encoder/decoder through onnxruntime, empty-context loop
-  - LIFT_TO_ALTER gains qb -0.5 and q# +0.5
+  - LIFT_TO_ALTER gains qb -0.5 and q# +0.5; a grace note in a tuplet value gets a note type (0.7.3)
   - a run of keySign symbols becomes one key with <key-step>/<key-alter>
   - where homr's cutter joins a braced pair of staves, the model is given each staff alone, and
     the two readings are written as one part with two staves (pairs.py, 0.6.0; before, the upper
@@ -138,6 +138,19 @@ def setup(threads, verbose=False):
     SEG.Segnet = keep_segnet
 
     G.LIFT_TO_ALTER.update({"qb": -0.5, "q#": 0.5})
+
+    # A grace note read with a tuplet's value ("note_12G": a grace in a run of triplet eighths; seen
+    # on two pages read by v8 models) keeps that number as its kern (vocabulary.kern_to_symbol_duration
+    # brings a tuplet's other notes to the power of two below, not a grace), and homr's writer has
+    # no note type for 12 or 6: the page was lost ("page not read: KeyError: 12", 0.7.2). Such a
+    # grace is written with the value it is printed with, the power of two below (12 an eighth, 6 a
+    # quarter), as homr writes a tuplet's notes. Every note value homr knows is looked up as before.
+    class NoteTypes(dict):
+        def __missing__(self, kern):
+            if isinstance(kern, int) and kern > 0 and V.prior_power_of_two(kern) != kern:
+                return self[V.prior_power_of_two(kern)]
+            raise KeyError(kern)
+    G.DURATION_NAMES = NoteTypes(G.DURATION_NAMES)
 
     def build_key(model_key, attributes):
         key = mxl.XMLKey()
