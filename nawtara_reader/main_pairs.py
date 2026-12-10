@@ -24,7 +24,10 @@ Nothing short is delivered quietly:
   - a sign the first model read on a staff in a bar and homr main did not: `signsDiffer`, as in 0.6.0;
     a note homr main was not sure has no sign is listed there too, as "<letter>?". In such a bar a quarter
     tone of the first model is written into homr main's note when one note can take it
-    (quarter_tones_into, 0.7.3; the bar stays doubted);
+    (quarter_tones_into, 0.7.3; the bar stays doubted). Where the staff's joined rows hold no note (the
+    join kept only the other staff of a system our model counted differently, or the staff's bars were
+    not homr's measures), our model's own reading of that staff gives the quarter tones it read there:
+    they are said in `signsDiffer` on homr main's bars, never written (_unseen_quarter_tones, 0.7.4);
   - the page stays the first model's (homr main failed or was refused): its quarter tones are too few to
     trust (else the page would not have gone to homr main), so each is written as the nearest half step
     and its bar says `signsDiffer` (hold_back_quarter_tones, 0.7.3);
@@ -452,6 +455,49 @@ def _signs_differ(first_rows, main_rows):
     return [list(missing) for _ in main_rows]
 
 
+def own_rows(part_rows, roles, lines):
+    """Our model's own rows of each staff before pairs.join (page.PART_ROWS: one entry per role, in plan
+    order, its rows one per bar segment and the line each starts on), with the system each is in:
+    {role: [(system number, row)]}. `lines`: plan["lines"] (line k of a role is the k-th system that
+    holds it). A row on no system of the plan is left out."""
+    out = {}
+    for i, r in enumerate(roles or []):
+        pr = part_rows[i] if part_rows and i < len(part_rows) else None
+        held = (lines or {}).get(r) or []
+        if not pr:
+            continue
+        out[r] = [(held[line], row) for row, line in zip(pr.get("rows") or [], pr.get("lines") or [])
+                  if isinstance(line, int) and 0 <= line < len(held)]
+    return out
+
+
+# ---- our model's quarter tones the comparison could not see (0.7.4) --------------------------------
+#
+# `_signs_differ` compares our model's joined rows with homr main's. Two ways leave it blind on a staff
+# of a system, and up to 0.7.3 a quarter tone our model read there went out as homr main's sharp or
+# natural with no word (the owner's photo of acc-iso-chord4-f2, v7: E4 and B2 half-sharps at p 0.90
+# and 0.80): pairs.join keeps only the skeleton staff of a system whose staves our model counted
+# differently (the other staff's rows are None), and pairs.staff_rows gives no notes to any row of a
+# staff whose bar segments are not homr's measures. There, our model's own rows of that staff (before
+# the join) say which quarter tones it read in that system; they go on homr main's bars of the system,
+# bar for bar when our model's bars holding music are as many, else on every bar, as `signsDiffer`
+# (the server's `signs_differ` doubt). They are only said: M1 does not see them.
+def _unseen_quarter_tones(own, system, a, mm):
+    """{homr main's bar: sorted signs} for one staff of one system: our model's quarter tones read there
+    (`own`: [(system, row)] of that staff) when none of its joined rows `a` holds a note."""
+    if any((x or {}).get("notes") for x in a):
+        return {}
+    mine = [row for k, row in own if k == system and (row or {}).get("events")]
+    signs = [sorted({f"{n['pitch'][0]}{n['lift']}" for n in (row.get("notes") or [])
+                     if n.get("lift") in QT_ALTER and n.get("pitch")}) for row in mine]
+    if not any(signs) or not mm:
+        return {}
+    if len(mine) == len(mm):
+        return {i: s for i, s in zip(mm, signs) if s}
+    every = sorted(set().union(*map(set, signs)))
+    return {i: every for i in mm}
+
+
 UNSIGNED_FLOOR = 0.9
 
 
@@ -770,12 +816,14 @@ def _key_token(key):
     return "keySignature_" + ",".join(signs)
 
 
-def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, layout=None, quarter_tone_keys=None):
+def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, layout=None, quarter_tone_keys=None,
+          own=None):
     """homr main's reading checked against the first model's and made the page's.
 
     first_xml: the first model's page.musicxml (joined); joined: pairs.join's record of it;
     first_bars: its conf.json bars; main_xml, taps: homr main's file and what the driver heard;
-    metre_fit, adds_up: page.py's; layout: the first model's layout.json (dict) or None.
+    metre_fit, adds_up: page.py's; layout: the first model's layout.json (dict) or None;
+    own: our model's own rows of each staff (own_rows), for the quarter tones the comparison missed.
     Returns dict(tree, bars, staves, layout, signsDiffer, mended) or raises Mismatch."""
     first_parts = ET.parse(first_xml).getroot().findall("part")
     tree = ET.parse(main_xml)   # the parser drops homr's position comments
@@ -815,6 +863,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     mended, out_systems, differ_total = {}, [], 0
     remap = {}   # homr main's bar -> the first model's bar (layout)
     differ = {}  # (bar, role) -> signs
+    unseen = {}  # (bar, role) -> our model's quarter tones the joined rows did not hold (0.7.4)
+    unseen_failed = 0
     qt_jobs = []  # (part, bar, staff, role, the first model's row there): M1
     silent = []  # (part, bar, staff): a staff neither reading holds there
     for k, system in enumerate(systems):
@@ -869,6 +919,11 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             a = [next((row for row in (first_bars[j].get("staves") or []) if row and row.get("staff") == s), None)
                  for j in vm if j < len(first_bars)]
             b = [(rows[gi][i] or {}).get(str(w)) for i in mm]
+            try:   # an extra: an error here leaves the bars as _signs_differ marks them
+                for i, signs in _unseen_quarter_tones((own or {}).get(r) or [], k, a, mm).items():
+                    unseen[(i, r)] = signs
+            except Exception:
+                unseen_failed += 1
             for n, (i, found, row) in enumerate(zip(mm, _signs_differ(a, b), b)):
                 found = found + _unsure_unsigned(row)
                 if found:
@@ -907,6 +962,18 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             continue
         if got:
             added[(i, r)] = got
+    # our model's quarter tones the comparison could not see: said, never written (M1 is done)
+    told = {}
+    for key, signs in unseen.items():
+        gi, w = where[key[1]]
+        if (gi, key[0], w) in silent or not _notes(measures[gi][key[0]], w):
+            continue   # no row of that staff in that bar (as below)
+        new = sorted(set(signs) - set(differ.get(key) or []))
+        if new:
+            differ_total += key not in differ
+            differ[key] = sorted(set(differ.get(key) or []) | set(new))
+            told[key] = new
+    unseen_rows = 0
     for gi, g in enumerate(groups):
         _state_clefs(parts[gi], len(g), g, first_parts[gi],
                      {(i, where[r][1]) for i, r in grafted if where[r][0] == gi})
@@ -951,6 +1018,9 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                     row["signsDiffer"] = differ[(i, r)]
                 if (i, r) in added:
                     row["quarterTonesAdded"] = added[(i, r)]
+                if (i, r) in told:
+                    row["quarterTonesUnseen"] = told[(i, r)]
+                    unseen_rows += 1
             staves.append(row)
         top = staves[0] or {}
         exp, got, number, new_system = fits[1][i]
@@ -986,7 +1056,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     return dict(tree=tree, bars=bars, keys=keys, systems=out_systems, layout=new_layout, signsDiffer=differ_total,
                 mended=len(grafted), missing=sum(1 for b in bars if b.get("missing")),
                 barCounts=sum(1 for b in bars if b.get("barCounts")),
-                quarterTonesAdded=sum(len(v) for v in added.values()), quarterTonesFailed=m1_failed)
+                quarterTonesAdded=sum(len(v) for v in added.values()), quarterTonesFailed=m1_failed,
+                quarterTonesUnseen=unseen_rows, quarterTonesUnseenFailed=unseen_failed)
 
 
 def mark_key_doubts(bars, marks, systems):
@@ -1088,8 +1159,13 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
                 layout = json.loads((out / layout_name).read_text())
             except (OSError, ValueError):
                 layout = None
+            try:   # an extra (0.7.4): without it the page is read as by 0.7.3
+                own = own_rows(getattr(P, "PART_ROWS", None), joined.get("planRoles") or plan.get("roles"),
+                               plan.get("lines"))
+            except Exception:
+                own = None
             got = build(out / xml_name, joined, doc["bars"], main_xml, taps,
-                        metre_fit or P.metre_fit, adds_up or P.adds_up, layout, plan.get("quarterToneKeys"))
+                        metre_fit or P.metre_fit, adds_up or P.adds_up, layout, plan.get("quarterToneKeys"), own)
         except (MainFailed, Mismatch) as e:
             return _failed(doc, joined, out / xml_name, " ".join(str(e).split())[:200], plan)
         except Exception as e:   # never lose a page the first model read
@@ -1131,6 +1207,10 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     st["quarterTonesAdded"] = got["quarterTonesAdded"]
     if got["quarterTonesFailed"]:
         st["quarterTonesFailed"] = got["quarterTonesFailed"]
+    if got["quarterTonesUnseen"]:
+        st["quarterTonesUnseen"] = got["quarterTonesUnseen"]
+    if got["quarterTonesUnseenFailed"]:
+        st["quarterTonesUnseenFailed"] = got["quarterTonesUnseenFailed"]
     return doc
 
 

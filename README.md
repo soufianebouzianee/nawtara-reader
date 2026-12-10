@@ -98,6 +98,16 @@ Written into `OUT_DIR`:
   (true or false; null if no time signature was read; a short first or last bar
   counts as adding up), `startsStaff`, `length` and `expected` (in quarter
   notes), plus the model files' short hashes, the thread count and timings.
+  From 0.7.5 each row of `bars` (and of `rows`) also has `rhythms`: one entry
+  per note and rest of the bar in reading order, chord notes included, with the
+  rhythm the file writes (`r`), the probability of the class the model chose
+  (`p`), the rhythm branch's other classes at or over 0.001, the five most
+  probable in all (`alts`: other durations, a rest, `chord`, `barline`),
+  `chord` when the note joins the one before it, and `model` when homr's
+  clean-up wrote another rhythm than the model chose; and `end`, the same
+  choices at the barline that closes the bar. The reading is unchanged: the
+  choices are only kept, for the server to decode a bar that does not fill its
+  metre again.
   `signatures` (from 0.4.0): every time signature the model read on part 1,
   in reading order: `bar` (the bar it opens, an index into `bars`), `staff`
   (the staff it was read on, from 1, top to bottom), `lowerFigure`, `prob`
@@ -161,7 +171,7 @@ parts of one staff each, the upper first, read as 0.5.3 read it
 (`staves.twoParts`). Staves joined only by their bar lines count as a pair only
 on a page that has a braced pair.
 
-## Piano: homr main (0.7.0, checks 0.7.1, quarter tones 0.7.2 and 0.7.3)
+## Piano: homr main (0.7.0, checks 0.7.1, quarter tones 0.7.2 to 0.7.4)
 
     ./nawtara-reader --pair-homr vendor/homr-main page.jpg out/
 
@@ -222,6 +232,16 @@ Our model's reading stays the yardstick. Nothing short is delivered quietly:
   tied note the other way nothing is written. Should writing fail, the bar
   is left as homr main read it, with its doubts (`staves.quarterTonesFailed`
   counts such bars).
+- Our model's own reading of a staff can miss that comparison: when it
+  counted the two staves of a system differently, the page keeps only one
+  of them there, and when its bars of a staff are not the bars homr wrote,
+  that staff's rows hold no notes. Up to 0.7.3 a quarter tone our model read
+  there went out as homr main's sharp or natural, with no doubt. From 0.7.4
+  the quarter tones our model read on such a staff of a system (its own
+  reading of that staff, bar by bar when it read as many bars there as homr
+  main, else on every bar of the system) are said in `signsDiffer` on homr
+  main's bars, and the row lists them in `quarterTonesUnseen`
+  (`staves.quarterTonesUnseen` counts the rows). They are never written.
 - When homr main fails, gives no answer within `NAWTARA_READER_PAIR_TIMEOUT`
   seconds (default 45), reads no note, or writes other parts, staves or
   systems than our model found, the page is our model's reading and says

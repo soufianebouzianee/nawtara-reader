@@ -232,6 +232,7 @@ def setup(threads, verbose=False):
                     worst=min(((getattr(s, "conf", 2), f"{s.rhythm} {s.pitch} {s.lift}") for s in real),
                               default=(None, ""))[1],
                     notes=[note_row(s) for s in seg if s.rhythm.startswith("note")],
+                    **dict(zip(("rhythms", "end"), rhythm_rows(seg))),
                     **({"signsDiffer": sorted({x for s in seg for x in getattr(s, "signs_differ", None) or []})}
                        if any(getattr(s, "signs_differ", None) for s in seg) else {})))
             # a trailing segment with no note may not have become a measure
@@ -570,6 +571,48 @@ def signatures_read(V, symbols, out, cleanup_tuplets=True):
     return rows
 
 
+# ---- the rhythm choices of each bar (0.7.5) ---------------------------------------------------------
+
+def rhythm_row(s, chord):
+    """One note or rest of the bar, in reading order (chord notes included), for a bar that does not
+    fill its metre (0.7.5): the rhythm the file writes ("r"), the probability of the class the model
+    chose ("p"), the other classes it gave at least onnx_loop.RHYTHM_FLOOR (0.001) ("alts": a duration, a
+    rest, "chord", "barline", ...), "chord" when the symbol joins the one before it, and "model" when
+    homr's clean-up wrote another rhythm than the model chose (a tuplet taken out of its bar)."""
+    dist = getattr(s, "rhythms", None) or {}
+    chosen = max(dist, key=dist.get) if dist else None
+    row = dict(r=s.rhythm, p=round(dist.get(chosen, 0.0), 4) if chosen else None,
+               alts={k: round(v, 4) for k, v in sorted(dist.items(), key=lambda kv: -kv[1]) if k != chosen})
+    if s.rhythm.startswith("note"):
+        row["pitch"] = s.pitch
+    if chord:
+        row["chord"] = True
+    if chosen is not None and chosen != s.rhythm:
+        row["model"] = chosen
+    return row
+
+def rhythm_rows(seg):
+    """conf.json rows "rhythms" of one bar segment (rhythm_row), and its "end": the choices at the
+    barline that closes it, when one does."""
+    out, chord = [], False
+    for s in seg:
+        if s.rhythm == "chord":
+            chord = True
+            continue
+        if s.rhythm.startswith(("note", "rest")):
+            out.append(rhythm_row(s, chord))
+        chord = False
+    last = seg[-1] if seg else None
+    end = None
+    if last is not None and ("barline" in last.rhythm or last.rhythm in ("repeatEnd", "repeatEndStart")):
+        dist = getattr(last, "rhythms", None) or {}
+        if dist:
+            chosen = max(dist, key=dist.get)
+            end = dict(r=last.rhythm, p=round(dist[chosen], 4),
+                       alts={k: round(v, 4) for k, v in sorted(dist.items(), key=lambda kv: -kv[1]) if k != chosen})
+    return out, end
+
+
 def signature_rows(xml_path):
     """conf.json "signatures": every time signature the model read on part 1, each with the bar it
     opens (index into "bars"), the staff it was read on (from 1, in reading order), its lower figure,
@@ -638,8 +681,9 @@ class OnnxStaff2Score:
         symbols, probs = reader.predict(x)
         STAFF_SECONDS.append(round(time.perf_counter() - t0, 3))
         raw = []
-        for s, (r, p, l, lifts) in zip(symbols, probs):
+        for s, (r, p, l, lifts, rhythms) in zip(symbols, probs):
             e = self.h.EncodedSymbol(*s)
+            e.rhythms = rhythms   # the rhythm branch's top classes (conf.json rows "rhythms", 0.7.5)
             e.conf = min(r, p, l) if e.rhythm.startswith("note") else r
             if e.rhythm.startswith("note") and e.lift in SIGNS:
                 e.sign = l   # how sure the model is of the sign it chose for this note
@@ -706,7 +750,9 @@ def bar_rows(xml_path, conf):
                         events=row.get("events"), worst=row.get("worst"),
                         startsStaff=i == 0 or new_system,
                         length=str(got), expected=None if exp is None else str(exp),
-                        notes=row.get("notes")))
+                        notes=row.get("notes"),
+                        # 0.7.5: the rhythm choices of the bar's notes and rests, and of its closing barline
+                        **({"rhythms": row["rhythms"], "end": row.get("end")} if "rhythms" in row else {})))
     return out
 
 

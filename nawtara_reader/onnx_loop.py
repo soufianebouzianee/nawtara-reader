@@ -4,7 +4,9 @@ homr's own loop (homr/transformer/decoder_inference.py) hands the
 decoder one context token at every later step and drifts on this model: do not use it.
 
 Added here: the probability of the chosen class of the rhythm, pitch and lift branches at each step
-(the confidence figures written to conf.json), and the lift branch's whole distribution (0.5.0).
+(the confidence figures written to conf.json), the lift branch's whole distribution (0.5.0), and the
+rhythm branch's top classes (0.7.5: conf.json rows "rhythms"; a bar that does not fill its metre can be
+decoded again from them by the server). The choice itself is unchanged: still the greedy argmax.
 """
 import numpy as np
 import onnxruntime as ort
@@ -20,6 +22,18 @@ def _top_prob(logits):
 
 # A lift class under this probability is left out of a note's distribution (conf.json "notes").
 LIFT_FLOOR = 0.005
+
+
+# The rhythm branch's classes kept for each symbol (conf.json rows "rhythms", 0.7.5): every class with at
+# least RHYTHM_FLOOR, the RHYTHM_TOP most probable, the chosen one always included.
+RHYTHM_FLOOR = 0.001
+RHYTHM_TOP = 5
+
+
+def _top_classes(probs, names, floor=RHYTHM_FLOOR, top=RHYTHM_TOP):
+    """{class name: probability} of the `top` most probable classes at or over `floor`, the largest always kept."""
+    order = np.argsort(-probs, kind="stable")[:top]
+    return {names[int(i)]: float(probs[int(i)]) for k, i in enumerate(order) if k == 0 or probs[int(i)] >= floor}
 
 
 def _softmax(logits):
@@ -56,7 +70,8 @@ class OnnxStaffReader:
         """x: float32 [1, 1, H, W]. Returns (symbols, probs): symbols are
         (rhythm, pitch, lift, articulation, slur, position) names, probs the (rhythm, pitch, lift)
         probabilities of the chosen classes, one per symbol, then the lift branch's distribution
-        ({lift name: probability}, classes under LIFT_FLOOR left out). The choice is unchanged."""
+        ({lift name: probability}, classes under LIFT_FLOOR left out), then the rhythm branch's top
+        classes ({rhythm name: probability}, _top_classes). The choice is unchanged."""
         cfg = self.cfg
         context = self.encode(x)
         empty = context[:, :0]
@@ -92,5 +107,6 @@ class OnnxStaffReader:
                         inv["articulation"][am[4]], inv["slur"][am[5]], inv["position"][am[3]]))
             lifts = _softmax(last[2])
             dist = {inv["lift"][i]: float(v) for i, v in enumerate(lifts) if v >= LIFT_FLOOR}
-            probs.append((_top_prob(last[0]), _top_prob(last[1]), _top_prob(last[2]), dist))
+            rhythms = _top_classes(_softmax(last[0]), inv["rhythm"])
+            probs.append((_top_prob(last[0]), _top_prob(last[1]), _top_prob(last[2]), dist, rhythms))
         return out, probs
