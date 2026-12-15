@@ -47,6 +47,7 @@ STAFF_SECONDS = []
 PLAN = []         # [plan] of a page read in pairs (pairs.plan): its systems, each staff's role
 PART_ROWS = []    # per part homr wrote, in order: its rows and the line of each (pairs.py)
 JOINED = []       # [what pairs.join did] once page.musicxml was rewritten with two staves
+PAGE_IMAGE = []   # [the page homr reads, as an image] (pairs.page_edges)
 STAFF_MAP = []    # [homr's staff map of the page being read] (pairs.complete)
 # the first model reads the lower staves too before the pair model is trusted with a page (a
 # quarter-tone sign in a left hand alone); NAWTARA_READER_PROBE_LOWERS=0 reads the upper staves only
@@ -495,6 +496,13 @@ def setup(threads, verbose=False):
     def h_symbol(name):
         return EncodedSymbol(name)
 
+    _predictions = M.load_and_preprocess_predictions
+    def load_and_preprocess_predictions(*a, **k):
+        out = _predictions(*a, **k)
+        PAGE_IMAGE[:] = [out[0].preprocessed]   # the page as homr reads it, for pairs.page_edges
+        return out
+    M.load_and_preprocess_predictions = load_and_preprocess_predictions
+
     _detect = M.detect_staff
     def detect_staff(debug, image, *a, **k):
         STAFF_MAP[:] = [image]   # homr's staff map, for pairs.complete
@@ -503,7 +511,16 @@ def setup(threads, verbose=False):
 
     _find = BD.find_braces_brackets_and_grand_staff_lines
     def find(debug, staffs, brace_dot):
-        return split_systems(_find(debug, staffs, brace_dot))
+        # an edge of the page is no brace (pairs.page_edges, 0.7.6)
+        edges = set()
+        if PAGE_IMAGE and staffs:
+            grey = PAGE_IMAGE[0]
+            grey = grey if grey.ndim == 2 else cv2.cvtColor(grey, cv2.COLOR_BGR2GRAY)
+            edges = pairs.page_edges(grey, staffs, brace_dot)
+        out = split_systems(_find(debug, staffs, [b for i, b in enumerate(brace_dot) if i not in edges]))
+        if edges:
+            STAFFS[-1]["pageEdges"] = len(edges)
+        return out
     M.find_braces_brackets_and_grand_staff_lines = find
 
     done = Future()
@@ -633,7 +650,7 @@ def signature_rows(xml_path):
 
 def reset():
     """Forget the last page (the lists above): call before each page of a run of several."""
-    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP):
+    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP, PAGE_IMAGE):
         kept.clear()
 
 

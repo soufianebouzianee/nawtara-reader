@@ -23,22 +23,114 @@ from PIL import Image
 TARGET_SPACE = 20.0
 MIN_SPACE_AT_1920 = 12.0
 MAX_WIDTH = 6000
+SMALL_AT_1920 = 6.0   # a space under this at 1920 px wide (enlarged over 3 times) needs five lines seen (0.7.6)
+BLOCK = 12            # ...looked for in the mean of this many columns: grain goes, a line stays, also a blurred one
+BLOCKS = 5            # ...in at least so many blocks side by side (one in between may miss)
+STEP = 1.0            # ...each line darker than the spaces beside it by this many grey levels
+ALONE = 0.5           # ...and the pitch under this share as strong above and below them: a staff ends, the pixel
+                      # rows of a photographed screen go on
+INK = 0.85            # ink is darker than this share of the paper around it
 
 
-def staff_space(img):
+def _grey(img):
     g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    if np.median(g) < 110: g = 255 - g
-    _, b = cv2.threshold(g, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    return 255 - g if np.median(g) < 110 else g
+
+
+def _runs(column):
+    """Where the dark runs of a 0/1 column start and end."""
+    d = np.diff(np.concatenate([[0], column, [0]]).astype(np.int8))
+    return np.where(d == 1)[0], np.where(d == -1)[0]
+
+
+def _vote(b):
+    """The staff space of a 0/1 page (1: dark): commonest dark run + commonest light run between dark runs."""
     h, w = b.shape
     dark, light = np.zeros(h + 1, np.int64), np.zeros(h + 1, np.int64)
     for c in b[:, :: max(1, w // 400)].T:
-        d = np.diff(np.concatenate([[0], c, [0]]).astype(np.int8)); st = np.where(d == 1)[0]; en = np.where(d == -1)[0]
+        st, en = _runs(c)
         if len(st) < 3: continue
         np.add.at(dark, np.clip(en - st, 0, h), 1); np.add.at(light, np.clip(st[1:] - en[:-1], 0, h), 1)
     if light[1:].sum() < 50: return None
     t = int(np.argmax(dark[1: max(2, h // 20)]) + 1); sp = int(np.argmax(light[2: max(3, h // 10)]) + 2)
     if light[sp] < 0.02 * light[1:].sum(): return None
     return t + sp
+
+
+def _ink(g):
+    """The page's ink against the paper around it (not one threshold for the whole picture): 0/1. Thin grey
+    lines in falling light, on a dim screen or beside black bars stay ink."""
+    h, w = g.shape
+    small = cv2.resize(g, (max(8, w // 8), max(8, h // 8)), interpolation=cv2.INTER_AREA)
+    paper = cv2.resize(cv2.medianBlur(small, 31), (w, h), interpolation=cv2.INTER_LINEAR)
+    return (g < INK * paper.astype(np.float32)).astype(np.uint8)
+
+
+def _longest(hit):
+    """The most blocks side by side that hold a hit, at heights 1 px apart at most from one to the next (a staff
+    may slope or curl); one block in between may miss (a bar line, a chord)."""
+    def near(r): return np.maximum(r, np.maximum(np.append(r[1:], 0), np.append(0, r[:-1])))
+    best, before, last = 0, np.zeros(len(hit), int), np.zeros(len(hit), int)
+    for column in hit.T:
+        now = np.where(column, 1 + np.maximum(near(last), near(before)), 0)
+        best, before, last = max(best, int(now.max())), last, now
+    return best
+
+
+def five_lines(g, space):
+    """In how many blocks of BLOCK columns side by side the grey picture shows a staff: five lines `space` px
+    apart (dark or light ones), and not the same pitch going on above and below. 0 where such a pattern runs on
+    further than the staff does."""
+    h, w = g.shape
+    if w < BLOCK: return 0
+    mean = g[:, : w // BLOCK * BLOCK].astype(np.float32).reshape(h, w // BLOCK, BLOCK).mean(2)
+    pad, staff = int(np.ceil(6 * space)) + 3, int(round(5 * space))
+    mean = np.pad(mean, ((pad, pad + staff), (0, 0)), mode="edge")
+    n = h + 2 * pad - 2                                       # every height the first line may have
+    def at(y):
+        i = int(y); return mean[i:i + n] * (1 - y + i) + mean[i + 1:i + 1 + n] * (y - i)
+    half = [at(k * space / 2) for k in range(9)]              # line, space, line, ... line
+    steps = np.stack([half[k] - half[k - 1] if k % 2 else half[k - 1] - half[k] for k in range(1, 9)])
+    strength = np.abs(steps.mean(0))
+    around = strength.copy()                                  # the strongest within half a space
+    for j in range(1, int(np.ceil(space / 2)) + 1):
+        around[j:] = np.maximum(around[j:], strength[:-j]); around[:-j] = np.maximum(around[:-j], strength[j:])
+    above, below = np.zeros_like(around), np.zeros_like(around)
+    above[staff:], below[:-staff] = around[:-staff], around[staff:]
+    alone = np.maximum(above, below) < ALONE * strength
+    goes_on = np.minimum(above, below) >= ALONE * strength
+    best = 0
+    for five in (steps.min(0) > STEP, steps.max(0) < -STEP):
+        if not (five & alone).any(): continue
+        found = _longest(five & alone)
+        if found > best and found > _longest(five & goes_on): best = found
+    return best
+
+
+def _staff_at(g, space):
+    """Whether a staff is seen at a voted space, which may be a px off."""
+    return any(five_lines(g, space + off) >= BLOCKS for off in (0, 0.5, -0.5, 1, -1) if space + off >= 2.5)
+
+
+def _black(g):
+    """One threshold for the whole picture (Otsu's): 0/1."""
+    return cv2.threshold(g, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+
+
+def staff_space(img):
+    """The staff space in px, or None when it cannot be told (homr's own resize then runs).
+
+    A vote that would enlarge the page more than about three times (under SMALL_AT_1920) is also what noise votes:
+    the grain of a photo of a phone screen, a page in uneven light. Such a page was read at 6000 px wide until the
+    time ran out (0.7.6). So that vote counts only where a staff of that space is seen in the grey picture
+    (five_lines: a small blurred page in a wide frame still shows one). Else the vote is taken again on the ink
+    against the paper around it, and needs its staff too."""
+    raw = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    space = _vote(_black(_grey(raw)))
+    if space is None or space * 1920 / raw.shape[1] >= SMALL_AT_1920: return space
+    if _staff_at(raw, space): return space
+    space = _vote(_ink(raw))
+    return space if space is not None and _staff_at(raw, space) else None
 
 
 def add_margin(img):

@@ -12,7 +12,7 @@ page.musicxml then holds; the first model's reading stays the yardstick and the 
 
 Nothing short is delivered quietly:
   - homr main fails, takes too long, reads no note, writes other parts or staves than the first model
-    found, or another number of systems: the page stays the first model's, every bar of its pairs
+    found (two parts of one staff are taken as the pair, _as_pair, 0.7.6), or another number of systems: the page stays the first model's, every bar of its pairs
     doubted (conf.json staves.pairModel "first: pair model failed", staves.pairFailure says why);
   - homr main read no lower staff in a system where the first model read one (homr's staff finder
     lost it): the first model's reading of that staff is put into those bars when both read as many
@@ -816,6 +816,110 @@ def _key_token(key):
     return "keySignature_" + ",".join(signs)
 
 
+# ---- a pair homr main wrote as two parts of one staff (0.7.6) ----------------------------------------
+#
+# A hymn's two staves stand under one system line with no brace: homr main then reads each staff alone and
+# writes two parts. Up to 0.7.5 that reading was thrown away ("parts differ: [2] against [1, 1]") and every
+# bar of the page doubted. Where our model read the page as pairs, the two parts are that pair.
+
+def _as_pair(root, rows):
+    """The two one-staff parts of homr main's reading (`root`, changed in place) written as one part of
+    two staves, as homr main writes a braced pair: the first part is staff 1, the second staff 2, its
+    voices numbered from 5. rows: what the driver heard of each part's bars (taps "parts").
+    Returns (rows of the one part, bars where the two staves have different keys in force). The two
+    must hold the same bars on the same lines: anything else is a Mismatch."""
+    upper, lower = root.findall("part")
+    above, below = upper.findall("measure"), lower.findall("measure")
+    if len(above) != len(below):
+        raise Mismatch("its parts hold different numbers of bars")
+    if pairs._lines_from_prints(above) != pairs._lines_from_prints(below):
+        raise Mismatch("its parts break lines at different bars")
+    if not isinstance(rows, list) or len(rows) != 2 or any(not isinstance(r, list) or len(r) != len(above) for r in rows):
+        raise Mismatch("probabilities not heard for every bar")
+    a, b = _divisions(upper), _divisions(lower)
+    common = a * b // math.gcd(a, b)
+    _scale(upper, common // a)
+    _scale(lower, common // b)
+    force, differ = [None, None], set()
+    for i, (m, n) in enumerate(zip(above, below)):
+        if (m.find("attributes/measure-style/multiple-rest") is None) != (n.find("attributes/measure-style/multiple-rest") is None):
+            raise Mismatch("a rest of several bars on one of its staves only")
+        stated = [x.find("attributes/key") for x in (m, n)]
+        force = [k if k is not None else old for k, old in zip(stated, force)]
+        texts = {pairs._key_text(k) for k in force if k is not None}
+        if len(texts) > 1:
+            differ.add(i)
+        attrs = m.find("attributes")
+        if attrs is None and (i == 0 or any(k is not None for k in stated)):
+            attrs = ET.Element("attributes")
+            m.insert(sum(1 for el in m if el.tag == "print"), attrs)
+        if any(k is not None for k in stated):
+            for k in attrs.findall("key"):
+                attrs.remove(k)
+            at = sum(1 for el in attrs if el.tag == "divisions")
+            keys = [copy.deepcopy(k) for k in force if k is not None]
+            if len(texts) > 1:
+                for number, k in enumerate(keys, 1):
+                    k.set("number", str(number))
+            else:
+                keys = keys[:1]
+            for k in reversed(keys):
+                attrs.insert(at, k)
+        if i == 0:
+            at = max((j + 1 for j, el in enumerate(attrs) if el.tag in ("divisions", "key", "time")), default=0)
+            symbol = ET.Element("part-symbol")
+            symbol.text = "none"
+            attrs.insert(at, symbol)
+            staves = ET.Element("staves")
+            staves.text = "2"
+            attrs.insert(at, staves)
+        put = []
+        for el in n:
+            if el.tag == "attributes":   # the key and the time are the first staff's
+                kept = ET.Element("attributes")
+                for clef in el.findall("clef"):
+                    clef = copy.deepcopy(clef)
+                    clef.set("number", "2")
+                    kept.append(clef)
+                if len(kept):
+                    put.append(kept)
+            elif el.tag in ("note", "forward", "backup"):
+                el = copy.deepcopy(el)
+                voice = el.find("voice")
+                if voice is not None:
+                    voice.text = str(int(voice.text) + 4)
+                if el.tag == "note":
+                    pairs._set_staff(el, 2)
+                elif el.find("staff") is not None:
+                    el.find("staff").text = "2"
+                put.append(el)
+        if i == 0:   # both clefs where the part opens
+            first = next((k for k, el in enumerate(put) if el.tag == "note"), len(put))
+            for el in [el for el in put[:first] if el.tag == "attributes"]:
+                put.remove(el)
+                for clef in el:
+                    attrs.append(clef)
+        back = _reach(m)
+        if back > 0 and any(el.tag in ("note", "forward") for el in put):
+            rewind = ET.Element("backup")
+            ET.SubElement(rewind, "duration").text = str(back)
+            put.insert(0, rewind)
+        at = next((k for k, el in enumerate(m) if el.tag == "barline" and el.get("location") != "left"), len(m))
+        for k, el in enumerate(put):
+            m.insert(at + k, el)
+    root.remove(lower)
+    listed = root.find("part-list")
+    if listed is not None:
+        for sp in listed.findall("score-part"):
+            listed.remove(sp)
+        listed.append(pairs._score_part(upper.get("id") or "P1", 0, True))
+    joined = []
+    for one, two in zip(*rows):
+        row = {"1": (one or {}).get("1"), "2": (two or {}).get("1")}
+        joined.append({k: v for k, v in row.items() if v is not None})
+    return [joined], differ
+
+
 def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, layout=None, quarter_tone_keys=None,
           own=None):
     """homr main's reading checked against the first model's and made the page's.
@@ -830,6 +934,11 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     root = tree.getroot()
     parts = root.findall("part")
     groups = joined["groups"]
+    rows = taps.get("parts") if isinstance(taps, dict) else None
+    two_parts, keys_differ = False, set()
+    if [len(g) for g in groups] == [2] and len(parts) == 2 and not any(map(_two_staves, parts)):
+        rows, keys_differ = _as_pair(root, rows)
+        parts, two_parts = root.findall("part"), True
     if [len(g) for g in groups] != [2 if _two_staves(p) else 1 for p in parts]:
         raise Mismatch(f"parts differ: {[len(g) for g in groups]} against {[2 if _two_staves(p) else 1 for p in parts]}")
     if root.find(".//pitch") is None:
@@ -838,7 +947,6 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     if len({len(m) for m in measures}) != 1:
         raise Mismatch("its parts hold different numbers of bars")
     total = len(measures[0])
-    rows = taps.get("parts") if isinstance(taps, dict) else None
     if not isinstance(rows, list) or len(rows) != len(parts) or any(not isinstance(r, list) or len(r) != total for r in rows):
         raise Mismatch("probabilities not heard for every bar")
     lines = [pairs._lines_from_prints(m) for m in measures]
@@ -860,6 +968,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
         scale[gi] = (common // a, common // b)
 
     bar_info = [dict() for _ in range(total)]
+    for i in keys_differ:
+        bar_info[i]["keysDiffer"] = True
     mended, out_systems, differ_total = {}, [], 0
     remap = {}   # homr main's bar -> the first model's bar (layout)
     differ = {}  # (bar, role) -> signs
@@ -880,6 +990,10 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             gi, w = where[r]
             has = any(_notes(measures[gi][i], w) for i in mm)
             first_has = r in system["staves"]
+            if (two_parts and has and not any(n.find("pitch") is not None for i in mm for n in _notes(measures[gi][i], w))
+                    and any(n.find("pitch") is not None for j in theirs if j < len(first_measures[gi])
+                            for n in _notes(first_measures[gi][j], w))):
+                raise Mismatch(f"a system's {r} staff read as rests")   # rests are no hand that was read
             if has:
                 present.append(r)
             elif first_has and r == "lower":
@@ -1054,7 +1168,7 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                           for s in layout.get("staves") or []]
             new_layout = dict(layout, bars=new_bars, staves=new_staves, aligned=True)
     return dict(tree=tree, bars=bars, keys=keys, systems=out_systems, layout=new_layout, signsDiffer=differ_total,
-                mended=len(grafted), missing=sum(1 for b in bars if b.get("missing")),
+                mended=len(grafted), twoParts=two_parts, missing=sum(1 for b in bars if b.get("missing")),
                 barCounts=sum(1 for b in bars if b.get("barCounts")),
                 quarterTonesAdded=sum(len(v) for v in added.values()), quarterTonesFailed=m1_failed,
                 quarterTonesUnseen=unseen_rows, quarterTonesUnseenFailed=unseen_failed)
@@ -1200,6 +1314,8 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     st["unpaired"] = 0
     st["pairModel"] = "pair"
     st["pairReader"] = "homr main"
+    if got["twoParts"]:   # homr main wrote the pair as two parts of one staff (_as_pair)
+        st["pairFromTwoParts"] = True
     st["signsDiffer"] = got["signsDiffer"]
     st["mended"] = got["mended"]
     st["missing"] = got["missing"]

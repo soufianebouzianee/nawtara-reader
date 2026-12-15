@@ -372,6 +372,26 @@ with the status bar above and the app's buttons below) are cut off before the
 page is read; boxes in `layout.json` are still on the image you gave
 (NOTICE, item 19).
 
+From 0.7.6, a page is enlarged more than about three times only where five
+lines that close together, and no more than five, are seen side by side: the
+grain or the pixel rows of a photo of a phone screen, or a page in uneven
+light, no longer make it 6000 px wide and minutes slow. And where the light falls off towards a dark edge, the dim part
+of the page stays when the dark beside it is cut off (NOTICE, items 17 and 19).
+
+From 0.7.6, the edge of a page is not taken for a brace. A screenshot's border
+or a black frame runs past every staff; homr saw pieces of it as strokes that
+join staves, so a melody's lines came back as a piano's two hands, or several
+of them as one group of which only the top line was read. A stroke that goes on
+more than five staff spaces beyond the staves it touches joins nothing
+(`pairs.page_edges`). A long line that ends on a staff still joins: it is the
+system's line of a song whose voice staff was cut off or not found.
+
+From 0.7.6, where homr main reads a page of pairs as two parts of one staff (a
+hymn, its two staves under one line with no brace), the two parts are taken as
+that pair, under the same checks as any other (`main_pairs._as_pair`;
+conf.json `staves.pairFromTwoParts`). Parts with different numbers of bars are
+still refused and the page doubted.
+
 ## Licence
 
 GNU Affero General Public License v3.0 (`LICENSE`), because it contains homr,

@@ -32,6 +32,120 @@ ROLES_PIANO = ("upper", "lower")
 ROLES_SONG = ("voice", "upper", "lower")
 
 
+# ---- what joins two staves, and what only passes by them (0.7.6) ------------------------------------
+#
+# homr takes two staves for one system when a tall thin stroke touches both. On a screenshot, or a page
+# in a black frame, the edge of the page is such a stroke: it runs past every staff at the left or right
+# end, homr sees pieces of it, and a melody's lines came back as a piano's two hands, or four of them as
+# one bracketed group of which only the top staff was read (lines lost with no word of it). A brace, a
+# bracket, a system's line or a bar line ends at the staves it joins; an edge goes on. One end may go on
+# all the same: a song whose voice staff was cut off, or not found, keeps its system's line, which runs up
+# from the piano's two staves to nothing we know. Its other end stands on a staff's outer line, where the
+# staves begin or inside them; an edge's other end does not, or it is the end of the picture itself.
+EDGE_PAST = 5.0     # staff spaces of ink beyond the outer staves a stroke touches: more than a bracket's hook or a
+                    # stem standing on a bar line
+EDGE_ENDS = 1.0     # staff spaces: how near a staff's outer line, and the staves' ends, such a line's other end stands
+EDGE_DARK = 0.8     # ink: under this share of the paper's grey beside it
+
+
+def _ink_run(grey, x, y, unit, known=()):
+    """(top, bottom, {row: column}) of the unbroken dark stroke through (x, y), or None: followed up and down a pixel
+    at a time, one pixel sideways at most in each row (a page may lean), over breaks of a third of a
+    staff space. known: strokes followed before; one that passes here is returned as it is."""
+    import numpy as np
+    height, width = grey.shape
+    side = max(3, int(round(4 * unit)))
+
+    def dark(row, col):
+        a, b = max(0, col - side), min(width, col + side + 1)
+        paper = np.percentile(grey[row, a:b], 85)   # the paper is on one side of an edge at least
+        return paper > 40 and grey[row, col] < EDGE_DARK * paper
+
+    def near(row, col, reach):
+        cols = [c for c in sorted(range(col - reach, col + reach + 1), key=lambda c: abs(c - col)) if 0 <= c < width]
+        return next((c for c in cols if dark(row, c)), None)
+
+    row, col = int(round(y)), int(round(x))
+    if not 0 <= row < height:
+        return None
+    start = near(row, col, max(2, int(round(unit))))
+    if start is None:
+        return None
+    for run in known:
+        if abs(run[2].get(row, -9) - start) <= 1:
+            return run
+    ends, track = [], {row: start}
+    for step in (-1, 1):
+        r, c, last, gap = row, start, row, 0
+        while 0 <= r + step < height and gap <= max(2, unit / 3):
+            r += step
+            found = near(r, c, 1)
+            if found is None:
+                gap += 1
+            else:
+                c, last, gap = found, r, 0
+                track[r] = c
+        ends.append(last)
+    return ends[0], ends[1], track
+
+
+def _outer_lines(staff, x):
+    """(top line, bottom line, left end, right end) of a homr staff at column x: a page may lean."""
+    grid = getattr(staff, "grid", None)
+    if not grid:
+        return staff.min_y, staff.max_y, staff.min_x, staff.max_x
+    at = min(grid, key=lambda p: abs(p.x - x))
+    return min(at.y), max(at.y), staff.min_x, staff.max_x
+
+
+def _ends_on_a_staff(run, box, staffs, unit, height):
+    """Whether one end of the stroke stands on the outer line of the staves it touches: its foot on the
+    lowest one's bottom line, or its head on the highest one's top line, no further left or right than
+    the staff goes, and not where the picture ends (an edge cut off there ends anywhere). The stroke is
+    the ink followed (run); then that ink with homr's box, where the box goes on: a system's line runs
+    into its brace's tip, and the ink may have been followed down the brace."""
+    top, bottom, track = run
+    (x, y), tall = box.center, max(box.size)
+    ink = ((top, track[top]), (bottom, track[bottom]))
+    whole = (min(ink[0], (y - tall / 2, x)), max(ink[1], (y + tall / 2, x)))
+    near = EDGE_ENDS * unit
+    margin = max(2, unit / 4)
+    for head, foot in (ink, whole):
+        touched = [s for s in staffs if s.min_y <= foot[0] and s.max_y >= head[0]]
+        for (end, at), staff, line in ((foot, max(touched, key=lambda s: s.max_y), 1),
+                                       (head, min(touched, key=lambda s: s.min_y), 0)):
+            if end <= margin or end >= height - 1 - margin:
+                continue
+            lines = _outer_lines(staff, at)
+            if abs(end - lines[line]) <= near and lines[2] - near <= at <= lines[3] + near:
+                return True
+    return False
+
+
+def page_edges(grey, staffs, boxes):
+    """The indices of `boxes` (homr's brace and bar-line candidates: center, size) that lie on an edge of
+    the page, not on a stroke that joins staves: the ink they stand on goes on more than EDGE_PAST
+    staff spaces above the highest staff it touches, or below the lowest, and neither of its ends stands
+    on a staff (_ends_on_a_staff). grey: the page homr reads, one channel; staffs: homr's staves (min_x,
+    max_x, min_y, max_y, average_unit_size, grid)."""
+    out, runs = set(), []
+    for i, box in enumerate(boxes):
+        (x, y), tall = box.center, max(box.size)
+        unit = float(min(staffs, key=lambda s: abs((s.min_y + s.max_y) / 2 - y)).average_unit_size)
+        if tall < 2 * unit:
+            continue   # too short to join anything
+        run = _ink_run(grey, x, y, unit, runs)
+        if run is None:
+            continue
+        runs.append(run)
+        touched = [s for s in staffs if s.min_y <= run[1] and s.max_y >= run[0]]
+        if touched and (min(s.min_y for s in touched) - run[0] > EDGE_PAST * unit
+                        or run[1] - max(s.max_y for s in touched) > EDGE_PAST * unit):
+            if not _ends_on_a_staff(run, box, staffs, unit, grey.shape[0]):
+                out.add(i)
+    return out
+
+
 def plan(systems, pair_page=True):
     """systems: (kind, a, b) in reading order, kind "pair" (a upper, b lower), "song" (a voice, b the
     pair (upper, lower)) or "single" (a, b None). `pair_page`: most of the page's staves sit in pairs

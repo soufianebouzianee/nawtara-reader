@@ -237,8 +237,12 @@ Checked against the code.
     under a quarter of its width gets a white margin (one image height above
     and below, 5 % at the sides), and an image whose staff spacing would fall
     under 12 px at homr's 1920 px width is resized so it is 20 px instead (at
-    most 6000 px wide). Other images go through homr's resize unchanged
-    (`nawtara_reader/page_scale.py`, installed from page.setup()).
+    most 6000 px wide). From 0.7.6 a spacing under 6 px at that width counts
+    only where a staff of it is seen in the grey picture; else it is
+    measured again on the ink against the paper around it, and the image is
+    not resized when no staff is seen there either. Other images go through
+    homr's resize unchanged (`nawtara_reader/page_scale.py`, installed from
+    page.setup()).
 18. Staff window (0.5.2): homr cuts each staff between the staff above and
     the staff below (`staff_parsing._calculate_region`, wrapped). When two
     staves it found overlap, that window could close to a pixel and the page
@@ -251,6 +255,8 @@ Checked against the code.
     then columns, outside the first and last that are mostly paper (half of
     them above 180 grey), when such a band is dark (mean under 60), at least
     3 % of the image, and the page inside it is paper (median above 180).
+    From 0.7.6 a dim part of the page at least 3 % wide between the dark
+    and the paper is kept.
     The result is a view of the image, so layout.json maps boxes back to the
     upload. An image without such a band is unchanged
     (`nawtara_reader/border_trim.py`, installed from page.setup()).
@@ -295,4 +301,16 @@ Checked against the code.
     our model gave and marked (`signsDiffer`, `quarterTonesHeld`,
     `quarterToneKeysHeld`). A page whose pairs' lower
     staves our model read with no note goes to homr main too (0.7.3,
-    `staves.quietPiano`).
+    `staves.quietPiano`). From 0.7.6 a reading homr main wrote as two parts of
+    one staff is first rewritten as one part of two staves, where our model
+    read the page as pairs and both parts hold the same bars on the same
+    lines (`staves.pairFromTwoParts`).
+21. Page edges (0.7.6): the brace and bar-line candidates homr hands to
+    `find_braces_brackets_and_grand_staff_lines` (wrapped in page.setup())
+    are first rid of those that lie on an edge of the page: a dark stroke
+    that goes on more than five staff spaces beyond the staves it touches.
+    It is kept where one of its ends stands on a staff's outer line within
+    the staff's width: the line of a system whose other staves were cut off
+    or not found (`pairs.page_edges`).
+    `homr.main.load_and_preprocess_predictions` is wrapped to keep the page
+    image for it; its result is unchanged.

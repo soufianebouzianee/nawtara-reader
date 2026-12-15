@@ -12,7 +12,9 @@ The same screenshot with the bands cut off read 26 of 26.
 What it does, after homr's autocrop: the page is the rows from the first to the last row that is mostly white
 (at least half of it above 180 grey). The rows above it go when they are dark (mean under 60) and at least 3 % of
 the image's height, and the page between them is paper (median above 180); the same for the rows below, then for
-the columns at the left and right of what is left.
+the columns at the left and right of what is left. Where the light falls off towards a band (a phone screen
+photographed in the dark), the dim part of the page beside it is kept: only the dark goes (0.7.6; the cut went
+through the clefs of every staff).
 The result is a view of the image, so layout.json maps every box back to the upload as for homr's own crop.
 An image with no such band (every scan and photo of a page on paper) is returned as it is, and read as before.
 """
@@ -46,6 +48,15 @@ def _cut(grey, axis):
     tail = grey[end:] if axis == 1 else grey[:, end:]
     start = first if first >= MIN_BAND * n and head.mean() < DARK else 0
     stop = end if n - end >= MIN_BAND * n and tail.mean() < DARK else n
+    # Between the dark band and the first row (column) of paper there may be more of the page, in falling light
+    # (0.7.6): where that part is as wide as a band, only the dark of the band goes.
+    level = grey.mean(axis=axis)
+    if start:
+        dim = first - (int(np.flatnonzero(level[:first] < DARK)[-1]) + 1)
+        start = first - dim if dim >= MIN_BAND * n else first
+    if stop < n:
+        dim = int(np.flatnonzero(level[end:] < DARK)[0])
+        stop = end + dim if dim >= MIN_BAND * n else end
     return start, stop
 
 
