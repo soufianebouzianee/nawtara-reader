@@ -24,13 +24,14 @@ import json
 import math
 import os
 import sys
+import time
 import types
 import xml.etree.ElementTree as ET
 from concurrent.futures import Future
 from fractions import Fraction
 from pathlib import Path
 
-from . import pairs
+from . import layout, line_clefs, pairs
 
 HERE = Path(__file__).resolve().parent
 HOMR_SRC = Path(os.environ.get("NAWTARA_READER_HOMR") or HERE.parent / "vendor")
@@ -41,12 +42,14 @@ SIGNS = frozenset(ALTER)   # lift classes that are an accidental sign (a natural
 
 STAFF_KEYS = []   # key token each staff read, in reading order
 STAFFS = []       # what homr's cutter found and what was fed to the model
+RUNAWAY_NOTES = 100  # notes and rests of one bar, on a page with two endings on one bar line: over it, not read
 MEASURES = []     # per-measure confidence rows of part 1
 SIGNATURES = []   # [rows] of the first voice: every time-signature token read (signatures_read)
 STAFF_SECONDS = []
 PLAN = []         # [plan] of a page read in pairs (pairs.plan): its systems, each staff's role
 PART_ROWS = []    # per part homr wrote, in order: its rows and the line of each (pairs.py)
 JOINED = []       # [what pairs.join did] once page.musicxml was rewritten with two staves
+CLEFS = []        # [line_clefs.Page] while a page of one-staff lines is read
 PAGE_IMAGE = []   # [the page homr reads, as an image] (pairs.page_edges)
 STAFF_MAP = []    # [homr's staff map of the page being read] (pairs.complete)
 # the first model reads the lower staves too before the pair model is trusted with a page (a
@@ -153,6 +156,19 @@ def setup(threads, verbose=False):
             raise KeyError(kern)
     G.DURATION_NAMES = NoteTypes(G.DURATION_NAMES)
 
+    # Two ending brackets read on one bar line (two starts, or two stops): MusicXML holds one ending a bar
+    # line, the second raised and the whole page was lost ("page not read: XMLChildContainerMaxOccursError",
+    # 0.7.5). The first is kept, as homr does with a second repeat. One of the two pages it came from then
+    # held a bar of 564 notes (the model repeating itself): such a page is still not read, as before.
+    _build_ending, left_out = G.build_barline_ending, []
+    def build_barline_ending(volta, xml, volta_number):
+        if xml.get_children_of_type(mxl.XMLEnding):
+            print("barline already has an ending", file=sys.stderr)
+            left_out.append(volta_number)
+            return
+        _build_ending(volta, xml, volta_number)
+    G.build_barline_ending = build_barline_ending
+
     def build_key(model_key, attributes):
         key = mxl.XMLKey()
         code = model_key.rhythm.split("_", 1)[1]
@@ -202,7 +218,10 @@ def setup(threads, verbose=False):
 
     _build_measures = G.build_measures
     def build_measures(args, voice, is_first_part, has_two_staves=False):
+        left_out.clear()
         measures = _build_measures(args, voice, is_first_part, has_two_staves)
+        if left_out and max(len(m.get_children_of_type(mxl.XMLNote)) for m in measures) > RUNAWAY_NOTES:
+            raise ValueError(f"two endings on one bar line and a bar of over {RUNAWAY_NOTES} notes")
         if is_first_part or PLAN:
             segs, cur = [], []
             for s in voice:
@@ -234,6 +253,7 @@ def setup(threads, verbose=False):
                               default=(None, ""))[1],
                     notes=[note_row(s) for s in seg if s.rhythm.startswith("note")],
                     **dict(zip(("rhythms", "end"), rhythm_rows(seg))),
+                    **clef_mark(real),
                     **({"signsDiffer": sorted({x for s in seg for x in getattr(s, "signs_differ", None) or []})}
                        if any(getattr(s, "signs_differ", None) for s in seg) else {})))
             # a trailing segment with no note may not have become a measure
@@ -391,7 +411,40 @@ def setup(threads, verbose=False):
     _parse_staffs = M.parse_staffs
     def parse_staffs(debug, staffs, image, config, selected_staff=-1):
         if not PLAN:
-            return _parse_staffs(debug, staffs, image, config=config, selected_staff=selected_staff)
+            def whole():
+                return _parse_staffs(debug, staffs, image, config=config, selected_staff=selected_staff)
+            CLEFS.clear()
+            # homr takes a page apart into single staves when its systems differ (a lead sheet that ends on two)
+            if SP._get_number_of_voices(SP._ensure_same_number_of_staffs(staffs, image)) != 1:
+                return whole()
+            # every staff a line of its own: one that prints no clef keeps the last printed one (line_clefs.py).
+            # The lines are read, decided on together, and handed out again only when one of them changed
+            CLEFS.append(line_clefs.Page())
+            t0 = time.perf_counter()
+            voices = whole()
+            preparing = time.perf_counter() - t0 - sum(STAFF_SECONDS)   # what handing the staves out again costs
+            first = [list(STAFF_KEYS), list(SIGNATURES), layout.staves_again(keep=True)]
+            try:
+                inference = SPT.inference
+
+                def read(picture):
+                    reading = inference.reader.predict(inference.tensor(picture))
+                    return reading, layout.heard()
+                page = CLEFS[0]
+                page.reserve = max(0.0, preparing)
+                if page.decide(read):
+                    t0 = time.perf_counter()
+                    STAFF_KEYS.clear()
+                    SIGNATURES.clear()
+                    layout.staves_again()
+                    voices = whole()
+                    page.seconds += time.perf_counter() - t0
+            except Exception as e:   # whatever goes wrong here, the page as it was first read stands
+                print(f"nawtara-reader: lines with no clef left as first read: {type(e).__name__}", file=sys.stderr)
+                STAFF_KEYS[:], SIGNATURES[:] = first[:2]
+                layout.staves_again(first[2])
+                CLEFS.clear()
+            return voices
         plan = PLAN[-1]
         regions = SR.StaffRegions(staffs)
         pairs.half_gap_cuts(plan)   # each staff of a pair cut at half the gap to the other
@@ -512,14 +565,19 @@ def setup(threads, verbose=False):
     _find = BD.find_braces_brackets_and_grand_staff_lines
     def find(debug, staffs, brace_dot):
         # an edge of the page is no brace (pairs.page_edges, 0.7.6)
-        edges = set()
+        edges, cuts, grey = set(), 0, None
         if PAGE_IMAGE and staffs:
             grey = PAGE_IMAGE[0]
             grey = grey if grey.ndim == 2 else cv2.cvtColor(grey, cv2.COLOR_BGR2GRAY)
             edges = pairs.page_edges(grey, staffs, brace_dot)
-        out = split_systems(_find(debug, staffs, [b for i, b in enumerate(brace_dot) if i not in edges]))
+        multi = _find(debug, staffs, [b for i, b in enumerate(brace_dot) if i not in edges])
+        if grey is not None and STAVES_MODE == "pairs":   # a stroke from system to system is no bracket (0.7.7)
+            multi, cuts = pairs.untie(multi, grey, lambda staves: HM.MultiStaff(staves, []))
+        out = split_systems(multi)
         if edges:
             STAFFS[-1]["pageEdges"] = len(edges)
+        if cuts:
+            STAFFS[-1]["systemsUntied"] = cuts
         return out
     M.find_braces_brackets_and_grand_staff_lines = find
 
@@ -650,7 +708,7 @@ def signature_rows(xml_path):
 
 def reset():
     """Forget the last page (the lists above): call before each page of a run of several."""
-    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP, PAGE_IMAGE):
+    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP, PAGE_IMAGE, CLEFS):
         kept.clear()
 
 
@@ -690,15 +748,25 @@ class OnnxStaff2Score:
 
     def predict(self, image):
         import time
+        import numpy as np
         x = self.tensor(image)
-        if self.dump is not None:
+        if self.dump is not None and not (CLEFS and CLEFS[0].replay is not None):
             self.dump.append(x)
         t0 = time.perf_counter()
         reader = self.pair_reader if (self.use_pair and self.pair_reader is not None) else self.reader
-        symbols, probs = reader.predict(x)
-        STAFF_SECONDS.append(round(time.perf_counter() - t0, 3))
+        mark, alike, page = None, None, CLEFS[0] if CLEFS else None
+        if page is not None and page.replay is not None:
+            line = page.next()   # decided already (line_clefs.py): no second decoding
+            (symbols, probs), mark, alike = line["reading"], line["mark"], line["alike"]
+            layout.heard(line["state"])
+        else:
+            symbols, probs = reader.predict(x)
+            if page is not None:
+                page.hear(np.array(image), (symbols, probs), layout.heard())
+        if page is None or page.replay is None:
+            STAFF_SECONDS.append(round(time.perf_counter() - t0, 3))
         raw = []
-        for s, (r, p, l, lifts, rhythms) in zip(symbols, probs):
+        for n, (s, (r, p, l, lifts, rhythms)) in enumerate(zip(symbols, probs)):
             e = self.h.EncodedSymbol(*s)
             e.rhythms = rhythms   # the rhythm branch's top classes (conf.json rows "rhythms", 0.7.5)
             e.conf = min(r, p, l) if e.rhythm.startswith("note") else r
@@ -706,6 +774,8 @@ class OnnxStaff2Score:
                 e.sign = l   # how sure the model is of the sign it chose for this note
             if e.rhythm.startswith("note"):
                 e.lifts = lifts   # the lift branch's distribution (conf.json "notes")
+            if mark:
+                e.clef_mark = "carried" if alike and alike[n] else mark   # a bar both readings hold alike: no doubt
             raw.append(e)
         out = self.h.collapse_keys(raw)
         STAFF_KEYS.append(next((o.rhythm for o in out if o.rhythm.startswith("keySignature_")), None))
@@ -755,6 +825,12 @@ def adds_up(fit, i):
     return False
 
 
+def clef_mark(symbols):
+    """{"clef": "unsure" | "moved" | "changed" | "carried"} for a bar of a line that prints no clef (line_clefs.py), else {}."""
+    marks = {getattr(s, "clef_mark", None) for s in symbols} - {None}
+    return {"clef": next(m for m in ("unsure", "moved", "changed", "carried") if m in marks)} if marks else {}
+
+
 def bar_rows(xml_path, conf):
     """conf.json "bars": one row per <measure> of part 1, in file order."""
     fit = metre_fit(xml_path)
@@ -768,6 +844,7 @@ def bar_rows(xml_path, conf):
                         startsStaff=i == 0 or new_system,
                         length=str(got), expected=None if exp is None else str(exp),
                         notes=row.get("notes"),
+                        **({"clef": row["clef"]} if "clef" in row else {}),   # 0.7.7 (clef_mark)
                         # 0.7.5: the rhythm choices of the bar's notes and rests, and of its closing barline
                         **({"rhythms": row["rhythms"], "end": row.get("end")} if "rhythms" in row else {})))
     return out
@@ -779,7 +856,8 @@ def joined_bar_rows(xml_path, joined):
     """conf.json "bars" of a page read in pairs: one row per bar of part 1, as for any page, from its
     first staff (staff 1: the upper staff, a song's voice), and for every bar `staves`, the rows of
     each staff of the page (`staff` numbered across the parts, `role`; null for a staff left out of
-    the bar), `unpaired` on every bar of a system whose staves did not hold as many bars, and
+    the bar), `unpaired` on every bar of a system whose staves did not hold as many bars, `untied`
+    on every bar of a system cut from one homr had tied it to (pairs.untie), and
     `keysDiffer` where two staves of one part read different keys."""
     fits = {}
     for r in joined["roles"]:
@@ -808,6 +886,8 @@ def joined_bar_rows(xml_path, joined):
             bar["unpaired"] = e["unpaired"]
         if e.get("missing"):
             bar["missing"] = e["missing"]
+        if e and PLAN and PLAN[-1]["systems"][e["system"]].get("untied"):
+            bar["untied"] = True
         if e.get("keysDiffer"):
             bar["keysDiffer"] = True
         out.append(bar)
@@ -833,13 +913,17 @@ def joined_conf(doc, joined):
     st["parts"] = [dict(part=f"P{i + 1}", staves=[joined["staffOf"][r] for r in g], roles=g)
                    for i, g in enumerate(joined["groups"])]
     st["systems"] = [dict(kind=s["kind"], staves=s["staves"], bars=s["bars"], paired=s["paired"],
-                          **({"quiet": True} if s.get("quiet") else {})) for s in joined["systems"]]
+                          **({"quiet": True} if s.get("quiet") else {}),
+                          **({"untied": True} if p.get("untied") else {}))
+                     for s, p in zip(joined["systems"], plan["systems"])]
     st["pairPage"] = plan.get("pairPage", True)
     st["quiet"] = sum(1 for s in joined["systems"] if s.get("quiet"))
     st["unpaired"] = sum(1 for s in joined["systems"] if not s["paired"])
     st["groups"] = [len(g) for g in STAFFS[0]["groups"]] if STAFFS else None
     st["pairedByBarLines"] = STAFFS[0].get("grouped", 0) if STAFFS else 0
     st["completed"] = len(STAFFS[0].get("completed", [])) if STAFFS else 0
+    if STAFFS and STAFFS[0].get("systemsUntied"):   # systems homr had tied into one, cut apart (pairs.untie)
+        st["systemsUntied"] = STAFFS[0]["systemsUntied"]
     st["twoParts"] = bool(plan.get("twoParts"))
     if plan.get("quarterToneEvidence"):   # what quarter tone our model read on the page (pairs.py)
         st["quarterToneEvidence"] = plan["quarterToneEvidence"]

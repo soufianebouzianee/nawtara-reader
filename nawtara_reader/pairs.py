@@ -146,6 +146,86 @@ def page_edges(grey, staffs, boxes):
     return out
 
 
+# ---- two systems a stroke ties together (0.7.7) ----------------------------------------------------
+#
+# A pencil stroke, or a crack of a photocopy, from one piano system down to the next: homr makes the two
+# one bracketed group, and of a group only the first system is read (page.split_systems). A whole system
+# was lost, and homr main's reading, which held it, was refused for having one system more. What makes
+# staves one system is the line at their left end; it is looked for between every two neighbours of a
+# group that holds two pairs or more, and where there is none the group is cut in two.
+#
+# The line is looked for as ONE straight stroke, followed into both staves: a printed system line runs on
+# along them, a measure number or a pencil stroke that stands between them does not. A pale or worn line
+# has breaks, so its longest break counts beside its ink. Measured on 41 pairs of neighbouring systems of
+# our made pages (pencil, specks, blur), which must be cut, and 69 of two pianos under one line (broken,
+# dropped out, small, leaning, a left end found 3.5 or 6 spaces off), which must not: 1 and 0 wrong. (The
+# first rule, ink anywhere near the left end in 0.8 of the rows between: 10 and 42.)
+# Not told apart: a page cropped so that its left line is gone is cut; a straight stroke drawn along the
+# left end from system to system still ties them.
+LEFT_REACH = 1.0    # staff spaces beyond the staves' left ends where the line may stand
+LEFT_PAST = 3.0     # staff spaces the line is followed into each of the two
+LEFT_LEAN = 0.05    # how far it may lean, share of its height (half a staff space at least)
+LEFT_BREAK = 2.0    # staff spaces: its longest break
+LEFT_INK = 0.8      # share of its rows with ink
+
+
+def joined_at_left(grey, above, below):
+    """Whether a line at the left end joins two staves one over the other (homr's staves, or a pair's two
+    merged): a straight stroke near their left ends, from LEFT_PAST spaces inside the one to as far inside
+    the other, with no break over LEFT_BREAK spaces and ink in LEFT_INK of its rows."""
+    import numpy as np
+    unit = float(min(above.average_unit_size, below.average_unit_size))
+    if below.min_y - above.max_y < 2 * unit:
+        return True   # no room between them to tell: left as homr has them
+    top = max(0, int(round(above.max_y - LEFT_PAST * unit)))
+    bottom = min(grey.shape[0], int(round(below.min_y + LEFT_PAST * unit)))
+    left = max(0, int(min(above.min_x, below.min_x) - LEFT_REACH * unit))
+    right = min(grey.shape[1], int(max(above.min_x, below.min_x) + LEFT_REACH * unit) + 1)
+    height, width, side = bottom - top, right - left, int(round(4 * unit))
+    if height < 2 or width < 1:
+        return False
+    paper = np.percentile(grey[top:bottom, max(0, left - side):right + side], 85, axis=1)[:, None]
+    dark = (grey[top:bottom, left:right] < EDGE_DARK * paper) & (paper > 40)
+    ink = dark.copy()
+    for k in range(1, max(1, int(round(unit / 8))) + 1):   # a line is not quite straight on a photo
+        ink[:, k:] |= dark[:, :-k]
+        ink[:, :-k] |= dark[:, k:]
+    rows, step = np.arange(height), max(1, int(unit / 8))
+    lean = int(max(unit / 2, LEFT_LEAN * height))
+    for start in range(0, width, step):
+        for end in range(max(0, start - lean), min(width, start + lean + 1), step):
+            on = np.flatnonzero(ink[rows, np.rint(start + (end - start) * rows / (height - 1)).astype(int)])
+            if len(on) < LEFT_INK * height:
+                continue
+            if max(on[0], height - 1 - on[-1], np.diff(on).max() - 1) <= LEFT_BREAK * unit:
+                return True
+    return False
+
+
+def untie(multi, grey, group):
+    """homr's groups with every group of two pairs or more cut where no line at the left joins its
+    neighbours. group: makes a group of a list of staves. Returns (groups, how many cuts); a group with
+    fewer pairs is returned as it is. The staves of a group that was cut say so (`_untied`, read by plan)."""
+    out, cuts = [], 0
+    for m in multi:
+        if sum(1 for s in m.staffs if getattr(s, "_pair", None)) < 2:
+            out.append(m)
+            continue
+        runs = [[m.staffs[0]]]
+        for above, below in zip(m.staffs, m.staffs[1:]):
+            if joined_at_left(grey, above, below):
+                runs[-1].append(below)
+            else:
+                runs.append([below])
+        out += [m] if len(runs) == 1 else [group(r) for r in runs]
+        cuts += len(runs) - 1
+        if len(runs) > 1:
+            for s in m.staffs:
+                for staff in (s, *(getattr(s, "_pair", None) or ())):
+                    staff._untied = True
+    return out, cuts
+
+
 def plan(systems, pair_page=True):
     """systems: (kind, a, b) in reading order, kind "pair" (a upper, b lower), "song" (a voice, b the
     pair (upper, lower)) or "single" (a, b None). `pair_page`: most of the page's staves sit in pairs
@@ -165,6 +245,8 @@ def plan(systems, pair_page=True):
         for role, staff in staves:
             row["staves"][role] = len(fed)
             fed.append(staff)
+        if any(getattr(staff, "_untied", False) for _, staff in staves):
+            row["untied"] = True   # cut from a neighbour homr had tied it to (untie)
         out.append(row)
     return dict(roles=list(roles), systems=out, fed=fed, keys=[], pairPage=pair_page)
 

@@ -314,3 +314,21 @@ Checked against the code.
     or not found (`pairs.page_edges`).
     `homr.main.load_and_preprocess_predictions` is wrapped to keep the page
     image for it; its result is unchanged.
+22. Systems a stroke ties together (0.7.7): a group that
+    `find_braces_brackets_and_grand_staff_lines` returns with two joined
+    pairs or more is cut between two neighbours that no line at their left
+    end joins (no straight stroke there that runs on into both, with ink on
+    0.8 of its rows and no break over two staff spaces; `pairs.untie`).
+23. Lines with no clef (0.7.7, `nawtara_reader/line_clefs.py`): on a page of
+    one-staff lines `homr.main.parse_staffs` (wrapped in page.setup()) is run a
+    second time when a line's clef was not printed or not sure, handing out the
+    readings already made. Where the page prints its clef on the first line
+    only, the staff picture of each later line gets the first line's clef and
+    key put in front of it and is read once more; that reading is used only when it names
+    the clef surely and holds no fewer notes and bars. A line whose clef is unsure
+    and that has something left of its staff is first read with that part of the
+    staff picture blanked. No file of homr is edited.
+24. Endings (0.7.7): `homr.music_xml_generator.build_barline_ending` is wrapped
+    in page.setup(): a second ending bracket read on a bar line that has one
+    is left out, as homr leaves out a second repeat. Before, the page was lost.
+    A page with such a line and a bar of over 100 notes is still not read.

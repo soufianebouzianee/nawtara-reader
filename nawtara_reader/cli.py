@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.7.6"
+VERSION = "0.7.7"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -140,6 +140,8 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
         staves=dict(mode=a.staves, read=len(P.STAFF_KEYS), keys=P.STAFF_KEYS,
                     pairs=len(P.STAFFS[0]["pairs"]) if P.STAFFS else 0,
                     pairedByGap=len(P.STAFFS[0].get("paired_by_gap", [])) if P.STAFFS else 0,
+                    **({"clefs": P.CLEFS[0].record, "clefSeconds": round(P.CLEFS[0].seconds, 2)}
+                       if P.CLEFS and P.CLEFS[0].record else {}),
                     **({"groupedIgnored": P.STAFFS[0]["groupedIgnored"]} if P.STAFFS and P.STAFFS[0].get("groupedIgnored") else {})),
         aligned=bool(conf and conf["segments"] == len(bars)),
         measures=conf["measures"] if conf else len(bars),

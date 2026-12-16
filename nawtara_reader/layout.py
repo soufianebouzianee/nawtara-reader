@@ -38,6 +38,24 @@ def reset():
     _STATE.update(attention=[], crops=[], canvas=None)
 
 
+def heard(state=None):
+    """The last decoding kept for the staff being read; heard(state) puts an earlier one back."""
+    if state is not None:
+        _STATE["raw"] = state[0]
+        if isinstance(_STATE.get("attention"), list):
+            _STATE["attention"][:] = state[1]
+    return _STATE.get("raw"), list(_STATE.get("attention") or [])
+
+
+def staves_again(before=None, keep=False):
+    """The page's staves are handed out a second time (line_clefs.py): forget the first, or put them back.
+    Returns the staves heard so far; keep: leaves them as they are."""
+    staves = RAW.get("staves")
+    if not keep:
+        RAW["staves"] = [] if before is None else before
+    return staves
+
+
 def _view_offset(whole, part):
     """(x, y) of `part` inside `whole` when it is a view of it, else (0, 0)."""
     try:

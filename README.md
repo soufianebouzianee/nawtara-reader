@@ -386,11 +386,35 @@ more than five staff spaces beyond the staves it touches joins nothing
 (`pairs.page_edges`). A long line that ends on a staff still joins: it is the
 system's line of a song whose voice staff was cut off or not found.
 
+From 0.7.7, a pencil stroke from one piano system down to the next does not make
+them one. homr took the two for one bracketed group, of which only the first system
+was read. A group of two pairs or more is now cut wherever no line at the staves'
+left end joins two neighbours (`pairs.untie`); two pianos under one system line stay
+one group, also where that line is worn or broken. `conf.json` says how many cuts were
+made (`staves.systemsUntied`) and, unless homr main read the page with the same
+systems, marks every bar of the systems concerned (`bars[].untied`). A page cropped so
+that its left line is gone is cut too, and a straight stroke drawn along the left end
+still ties two systems.
+
 From 0.7.6, where homr main reads a page of pairs as two parts of one staff (a
 hymn, its two staves under one line with no brace), the two parts are taken as
 that pair, under the same checks as any other (`main_pairs._as_pair`;
 conf.json `staves.pairFromTwoParts`). Parts with different numbers of bars are
 still refused and the page doubted.
+
+From 0.7.7, a page of one-staff lines that prints its clef and key on the first
+line only (a lead sheet, a jazz chart) keeps them on the lines below: each such
+line is read once more with a picture of the last printed clef and key in front
+of it, at most 14 lines a page. Where most lines print their clef, none is read so; one
+whose clef is unsure is only marked. A line with something left of its staff (a boxed
+number) is first read with that blanked, nothing put in, and is left unmarked when that names
+surely the clef of the line above, with its key and the same notes. All of it together
+adds about 15 seconds to a page at most; lines over the limit are "unsure". An error
+leaves the page as first read. conf.json says it per bar (`clef`: "carried", the same clef
+and notes, the key's signs aside; "changed", the same clef with other notes in this bar, or in the line
+where the two readings hold another number of bars; "moved", it
+had been read in another clef; "unsure", the clef or key could not be told and the first
+reading stands) and per line (`staves.clefs`, `staves.clefSeconds`). See `nawtara_reader/line_clefs.py` (NOTICE, item 23).
 
 ## Licence
 
