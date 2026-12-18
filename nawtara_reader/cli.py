@@ -38,7 +38,11 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.7.7"
+# onnxruntime reports its use to its maker unless told not to (0.7.8): off before it is loaded, for
+# homr main's process too (it inherits this environment); a value set by the caller is kept
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+
+VERSION = "0.7.8"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 

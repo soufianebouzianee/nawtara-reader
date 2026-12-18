@@ -332,3 +332,19 @@ Checked against the code.
     in page.setup(): a second ending bracket read on a bar line that has one
     is left out, as homr leaves out a second repeat. Before, the page was lost.
     A page with such a line and a bar of over 100 notes is still not read.
+25. Frames and tablatures (0.7.8): `pairs.page_edges` (item 21) also follows
+    each stroke as pale ink, under 0.9 of the paper's grey beside it. A stroke
+    that, so followed, runs past two staves or more on to the top or the foot
+    of the picture is an edge: a frame drawn in grey, or a frame line on a
+    tilted photo that is dark only where it crosses the staves' left ends.
+    Pale ink is also followed where homr saw a stroke and no dark ink, or only
+    a crumb of it, lies under it. It never makes an edge of a dark stroke that
+    stands on a staff: a shaded margin or a crease beside a system line. Ink
+    that touches no staff is passed over. In a pair, the lower staff is a
+    tablature, and is left out as a lower staff holding no note is, when its
+    staff space is over 1.5 times its upper staff's, no clef was read on any
+    lower staff of the page, and six evenly spaced lines are counted straight
+    across it (`pairs.staff_lines`, `pairs.tablature`).
+26. Usage events (0.7.8): cli.py sets `ORT_DISABLE_TELEMETRY=1` before
+    onnxruntime is loaded, unless the caller set it; homr main's process
+    inherits it. onnxruntime then sends no usage events to its maker.

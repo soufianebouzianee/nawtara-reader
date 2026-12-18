@@ -26,6 +26,7 @@ the bar of each role it was made from.
 import copy
 from fractions import Fraction
 import math
+import sys
 import xml.etree.ElementTree as ET
 
 ROLES_PIANO = ("upper", "lower")
@@ -46,12 +47,15 @@ EDGE_PAST = 5.0     # staff spaces of ink beyond the outer staves a stroke touch
                     # stem standing on a bar line
 EDGE_ENDS = 1.0     # staff spaces: how near a staff's outer line, and the staves' ends, such a line's other end stands
 EDGE_DARK = 0.8     # ink: under this share of the paper's grey beside it
+EDGE_PALE = 0.9     # a thin frame drawn in grey (a screenshot's border, 12-17: grey 207 on paper 250): followed at this
+                    # share when no ink is found at EDGE_DARK where homr saw a stroke
 
 
-def _ink_run(grey, x, y, unit, known=()):
+def _ink_run(grey, x, y, unit, known=(), share=EDGE_DARK):
     """(top, bottom, {row: column}) of the unbroken dark stroke through (x, y), or None: followed up and down a pixel
     at a time, one pixel sideways at most in each row (a page may lean), over breaks of a third of a
-    staff space. known: strokes followed before; one that passes here is returned as it is."""
+    staff space. known: strokes followed before; one that passes here is returned as it is. share: ink is
+    under this share of the paper's grey beside it."""
     import numpy as np
     height, width = grey.shape
     side = max(3, int(round(4 * unit)))
@@ -59,7 +63,7 @@ def _ink_run(grey, x, y, unit, known=()):
     def dark(row, col):
         a, b = max(0, col - side), min(width, col + side + 1)
         paper = np.percentile(grey[row, a:b], 85)   # the paper is on one side of an edge at least
-        return paper > 40 and grey[row, col] < EDGE_DARK * paper
+        return paper > 40 and grey[row, col] < share * paper
 
     def near(row, col, reach):
         cols = [c for c in sorted(range(col - reach, col + reach + 1), key=lambda c: abs(c - col)) if 0 <= c < width]
@@ -112,6 +116,8 @@ def _ends_on_a_staff(run, box, staffs, unit, height):
     margin = max(2, unit / 4)
     for head, foot in (ink, whole):
         touched = [s for s in staffs if s.min_y <= foot[0] and s.max_y >= head[0]]
+        if not touched:
+            continue    # ink between staves, on none of them
         for (end, at), staff, line in ((foot, max(touched, key=lambda s: s.max_y), 1),
                                        (head, min(touched, key=lambda s: s.min_y), 0)):
             if end <= margin or end >= height - 1 - margin:
@@ -124,25 +130,52 @@ def _ends_on_a_staff(run, box, staffs, unit, height):
 
 def page_edges(grey, staffs, boxes):
     """The indices of `boxes` (homr's brace and bar-line candidates: center, size) that lie on an edge of
-    the page, not on a stroke that joins staves: the ink they stand on goes on more than EDGE_PAST
-    staff spaces above the highest staff it touches, or below the lowest, and neither of its ends stands
-    on a staff (_ends_on_a_staff). grey: the page homr reads, one channel; staffs: homr's staves (min_x,
-    max_x, min_y, max_y, average_unit_size, grid)."""
-    out, runs = set(), []
+    the page, not on a stroke that joins staves. grey: the page homr reads, one channel; staffs: homr's
+    staves (min_x, max_x, min_y, max_y, average_unit_size, grid). An edge, when neither end of the ink
+    stands on a staff (_ends_on_a_staff):
+      - the ink goes on more than EDGE_PAST staff spaces above the highest staff it touches, or below the
+        lowest (0.7.6);
+      - followed as pale ink (EDGE_PALE), it goes on past the staves to the top or the foot of the
+        picture: a frame drawn in grey, or a frame line on a tilted photo that is dark only where it
+        crosses the staves' left ends (12-17). A dark stroke, a brace or a system line, ends at its staves.
+    Pale ink is also what is followed where no dark ink, or a crumb of it, lies under homr's stroke. Pale ink never
+    makes an edge of a dark stroke that stands on a staff: a shaded margin or a crease beside a system line."""
+    out, runs, pales = set(), [], []
+    height = grey.shape[0]
+    margin = 2
     for i, box in enumerate(boxes):
         (x, y), tall = box.center, max(box.size)
         unit = float(min(staffs, key=lambda s: abs((s.min_y + s.max_y) / 2 - y)).average_unit_size)
         if tall < 2 * unit:
             continue   # too short to join anything
         run = _ink_run(grey, x, y, unit, runs)
-        if run is None:
-            continue
-        runs.append(run)
-        touched = [s for s in staffs if s.min_y <= run[1] and s.max_y >= run[0]]
-        if touched and (min(s.min_y for s in touched) - run[0] > EDGE_PAST * unit
-                        or run[1] - max(s.max_y for s in touched) > EDGE_PAST * unit):
-            if not _ends_on_a_staff(run, box, staffs, unit, grey.shape[0]):
+        if run is not None:
+            runs.append(run)
+        pale = _ink_run(grey, x, y, unit, pales, EDGE_PALE)
+        if pale is not None:
+            pales.append(pale)
+        dark = run
+        # a dark stroke under homr's box that stands on a staff joins staves: pale ink beside it (shading, a crease)
+        # cannot make it an edge
+        joins = dark is not None and dark[1] - dark[0] >= tall / 2 and _ends_on_a_staff(dark, box, staffs, unit, height)
+        if pale is not None and (run is None or (run[1] - run[0] < tall / 2 and pale[1] - pale[0] > run[1] - run[0])):
+            # no dark ink, or a crumb of it, where homr saw a stroke: a pale one, as a frame drawn in grey
+            run = pale
+        for ink, whole in ((run, False), (pale, True)):
+            if ink is None or (whole and joins):
+                continue
+            touched = [s for s in staffs if s.min_y <= ink[1] and s.max_y >= ink[0]]
+            if not touched:
+                continue
+            past = (min(s.min_y for s in touched) - ink[0] > EDGE_PAST * unit
+                    or ink[1] - max(s.max_y for s in touched) > EDGE_PAST * unit)
+            if whole:   # the pale ink counts only where it reaches the picture's end
+                edge = past and len(touched) >= 2 and (ink[0] <= margin or ink[1] >= height - 1 - margin)
+            else:
+                edge = past
+            if edge and not _ends_on_a_staff(ink, box, staffs, unit, height):
                 out.add(i)
+                break
     return out
 
 
@@ -508,6 +541,116 @@ def counted(measures, bars):
     return out
 
 
+# A guitar's or an oud's tablature under the music (12-17): six lines, fret numbers, braced to the staff above.
+# homr finds it as a staff whose spaces are about twice the music staff's; the model reads no clef on it,
+# and now and then a note from a fret number. A tablature staff is music already on the staff above: it
+# is left out as a lower staff holding no note is, and costs nothing.
+TAB_SPACE = 1.5     # a lower staff's space over its upper staff's, above which it may be a tablature
+TAB_LINES = 6       # the lines of a tablature (a staff has five)
+LINE_COVER = 0.5    # a staff line crosses this share of the columns at least (notes and fret numbers sit on it)
+
+
+def staff_lines(grey, staff, others=(), samples=31):
+    """How many staff lines the staff has: lines that go straight across it (the same height, along the staff's
+    lean, in LINE_COVER of the columns sampled and at both of its ends) and are evenly spaced about one staff
+    space apart; the longest such run. A tablature has six. Not counted: a slur or a hairpin (its height
+    changes), an 8va, volta or pedal line and a lyric extender (they stop short of the staff's ends, or are
+    spaced otherwise), a line of another staff (others: the page's other staves), a note or a fret number (a
+    few columns only). Thin dark runs are looked for from 1.5 spaces above the staff to 1.5 below. None
+    without the page or the staff's ends, or with nothing in the picture to count."""
+    import numpy as np
+    unit = float(getattr(staff, "average_unit_size", 0) or 0)
+    if grey is None or unit <= 0 or not all(hasattr(staff, k) for k in ("min_x", "max_x", "min_y", "max_y")):
+        return None
+    height, width = grey.shape[:2]
+    left, right = max(0.0, float(staff.min_x)), min(float(width - 1), float(staff.max_x))   # homr's ends may pass the picture's
+    if right - left < 10:
+        return None
+    middle = _outer_lines(staff, (left + right) / 2)[0]
+    xs = np.linspace(left + 0.05 * (right - left), right - 0.05 * (right - left), samples).astype(int)
+    found, used = [], []
+    for n, x in enumerate(xs):
+        shift = _outer_lines(staff, x)[0] - middle   # a leaning staff: its lines are this much lower here
+        top = int(max(0, staff.min_y + shift - 1.5 * unit))
+        bottom = int(min(height, staff.max_y + shift + 1.5 * unit))
+        cells = grey[top:bottom, max(0, x - 2):min(width, x + 3)].astype(float)
+        if cells.shape[0] < 4 or cells.shape[1] == 0:
+            continue
+        used.append(n)
+        dark = cells.mean(axis=1) < 0.7 * np.percentile(cells, 90)
+        start = None
+        for row, d in enumerate(list(dark) + [False]):
+            if d and start is None:
+                start = row
+            elif not d and start is not None:
+                if row - start <= max(2, unit / 3):
+                    found.append((top + (start + row - 1) / 2 - shift, n))
+                start = None
+    if len(used) < samples / 2:
+        return None
+    # rows found in the columns, gathered into lines at one height: a line spans `tol` at most, so a stroke whose
+    # height drifts along the staff (a slur, a hairpin, a straight line over a leaning staff) breaks into pieces
+    tol = max(2.0, unit / 5)
+    lines = []
+    for y, n in sorted(found):
+        if lines and y - lines[-1]["first"] <= tol:
+            lines[-1]["ys"].append(y)
+            lines[-1]["cols"].add(n)
+        else:
+            lines.append(dict(ys=[y], cols={n}, first=y))
+    ends = (set(used[:3]), set(used[-3:]))
+    straight = sorted(float(np.median(line["ys"])) for line in lines
+                      if len(line["cols"]) >= LINE_COVER * len(used)
+                      and all(len(line["cols"] & end) >= 2 for end in ends))
+    straight = [y for y in straight if not any(o is not staff and hasattr(o, "min_y") and o.min_y - tol <= y <= o.max_y + tol
+                                               for o in others)]
+    best = min(len(straight), 1)
+    for i in range(len(straight) - 1):
+        gap = straight[i + 1] - straight[i]
+        if not 0.55 * unit <= gap <= 1.35 * unit:
+            continue
+        j = i + 1
+        while j + 1 < len(straight) and abs(straight[j + 1] - straight[j] - gap) <= 0.15 * gap:
+            j += 1
+        best = max(best, j - i + 1)
+    return best
+
+
+def _page_grey():
+    """The page homr read (page.PAGE_IMAGE), one channel, when a page is being read; else None."""
+    page = sys.modules.get("nawtara_reader.page")
+    image = getattr(page, "PAGE_IMAGE", None)
+    if not image:
+        return None
+    grey = image[0]
+    if grey.ndim == 3:
+        import cv2
+        grey = cv2.cvtColor(grey, cv2.COLOR_BGR2GRAY)
+    return grey
+
+
+def tablature(plan, system, measures, grey=None):
+    """Whether the system's lower staff is a tablature: six lines counted on it (staff_lines; a staff fed
+    without the page may say so as `lines`), its staff space over TAB_SPACE times its upper staff's, and no
+    clef read on any lower staff of the page (measures: all their bars). A staff drawn larger with a clef
+    (the main staff under a small cue staff) is music, and so is a wide staff with no clef read but no
+    sixth line: its notes, if lost, stay doubted."""
+    staves, fed = system["staves"], plan.get("fed") or []
+    if "upper" not in staves or "lower" not in staves or max(staves["upper"], staves["lower"]) >= len(fed):
+        return False
+    upper, lower = fed[staves["upper"]], fed[staves["lower"]]
+    up = getattr(upper, "average_unit_size", None)
+    lo = getattr(lower, "average_unit_size", None)
+    if not up or not lo or float(lo) <= TAB_SPACE * float(up):
+        return False
+    if any(measure.find("attributes/clef") is not None for measure in measures):
+        return False
+    lines = getattr(lower, "lines", None)
+    if lines is None:
+        lines = staff_lines(grey, lower, others=fed)
+    return lines is not None and lines >= TAB_LINES
+
+
 def pitched(measures, bars):
     """Whether any of these bars holds a note (a rest is not one)."""
     return any(n.find("pitch") is not None for i in bars for n in measures[i].findall("note"))
@@ -558,6 +701,7 @@ def join(xml_path, plan, part_rows):
     measures = {r: p.findall("measure") for r, p in zip(roles, parts)}
     rows = {r: (part_rows[i] if i < len(part_rows) else None) for i, r in enumerate(roles)}
     lines, aligned = {}, True
+    grey = _page_grey()
     for r in roles:
         pr = rows[r]
         if pr is not None and pr["segments"] == len(measures[r]) and len(pr["lines"]) == len(measures[r]):
@@ -574,8 +718,10 @@ def join(xml_path, plan, part_rows):
             k = plan["lines"][r].index(number)
             bars[r] = [i for i, line in enumerate(lines[r]) if line == k]
         # a lower staff read as holding no note (a lead sheet's empty staff, staff paper under a
-        # melody) is not delivered and not doubted: nothing of it would sound
-        quiet = "lower" in present and "voice" not in roles and not pitched(measures["lower"], bars["lower"])
+        # melody), or a tablature, is not delivered and not doubted: nothing of it would sound, or
+        # what it holds sounds on the staff above
+        quiet = "lower" in present and "voice" not in roles and (
+            not pitched(measures["lower"], bars["lower"]) or tablature(plan, system, measures["lower"], grey))
         if quiet:
             present.remove("lower")
         music = {r: counted(measures[r], bars[r]) for r in present}

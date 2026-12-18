@@ -416,6 +416,18 @@ where the two readings hold another number of bars; "moved", it
 had been read in another clef; "unsure", the clef or key could not be told and the first
 reading stands) and per line (`staves.clefs`, `staves.clefSeconds`). See `nawtara_reader/line_clefs.py` (NOTICE, item 23).
 
+From 0.7.8, a frame drawn in grey, a frame line that leans on a tilted photo,
+or the paper's edge is not taken for a brace either: a stroke followed as pale
+ink that runs past the staves on to the top or the foot of the picture joins
+nothing. A shaded margin or a crease beside a system line never makes that line
+an edge. A tablature under a staff (six evenly spaced lines, fret numbers) is
+left out, as an empty lower staff is: its music is on the staff above
+(`pairs.page_edges`, `pairs.tablature`; NOTICE, item 25).
+
+From 0.7.8, the reader switches off onnxruntime's usage events
+(`ORT_DISABLE_TELEMETRY=1`, unless it is set already), for homr main's process
+too (NOTICE, item 26).
+
 ## Licence
 
 GNU Affero General Public License v3.0 (`LICENSE`), because it contains homr,
