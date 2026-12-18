@@ -410,6 +410,8 @@ def setup(threads, verbose=False):
     import homr.staff_regions as SR
     _parse_staffs = M.parse_staffs
     def parse_staffs(debug, staffs, image, config, selected_staff=-1):
+        from . import bar_repeats   # its signs painted over before the model reads (bar_repeats.paint)
+        bar_repeats.paint(image, staffs, PAGE_IMAGE[0] if PAGE_IMAGE else None)
         if not PLAN:
             def whole():
                 return _parse_staffs(debug, staffs, image, config=config, selected_staff=selected_staff)

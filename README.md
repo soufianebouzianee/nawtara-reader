@@ -428,6 +428,43 @@ From 0.7.8, the reader switches off onnxruntime's usage events
 (`ORT_DISABLE_TELEMETRY=1`, unless it is set already), for homr main's process
 too (NOTICE, item 26).
 
+From 0.7.9, bar repeat signs: the sign that repeats the bar before (a slash between two
+dots), or the two or four before (two or four slashes over a bar line), is a word the model
+does not have. It is found on the page with rules on the image, no model
+(`nawtara_reader/bar_repeats.py`), and painted over before the model reads: a whole-bar rest
+in each of its bars on its line, the bar line through a sign of two or four bars kept. A sign
+is painted only when its bars hold nothing on the staff but the sign (what stands above or
+below the staff is not looked at); else nothing is painted (`painted` false). conf.json lists
+every sign found, painted or not (`barRepeats`, with `bars`: their places in the reading,
+null where they could not be told), and marks the bars of each sign it could place
+(`barRepeat` on their rows of `bars`: `count`, how many bars the sign stands for; `of`, which
+of them this is; `sure`, whether the count is certain; `slashes`, `onBarLine`). Unlike the
+rest of conf.json, the places are taken from `layout.json` (the box of the bar read around
+the sign, else the bar lines before it). A painted sign whose bars cannot be told marks every
+bar of its staff `{"sign", "placed": false}`, for the server to doubt; an unpainted one whose
+bars cannot be told marks nothing. A sign's bars stop at a bar line closer than 12 spaces to
+the end of homr's staff: the stretch past it is taken for margin. Such a sign stands for fewer
+bars on its line than it shows, its count is not sure, `next` on the sign says how many of its
+bars fall on the next line, and nothing past the bar line where its bars stop is touched. A
+sign whose last bar ends where homr's staff ends, with no bar line seen there, is not sure
+either. A sign with `next`, a sign over a bar line whose count is not sure, and a painted sign
+over a bar line that could not be placed mark, when their staff is known, every bar after
+them on it `{"placed": false, "after": true}` and the next line's first bars `{"placed":
+false, "next": true}`, for the server to doubt. On a page's last line there is no next line:
+how many bars fall past it goes to `barRepeatsNextPage`. A column inked over most of the
+staff's height in the middle of a sign (a bar line the finder missed) makes the sign one over
+that bar line, its count not sure; such a column more than a space from the bar line under a
+sign makes its count not sure. The bar line through a sign, and such columns, are redrawn by
+the paint; a fainter or more broken bar line in the sign's box may be painted out. Ink beside
+two strokes that may be a sign of four makes a two-stroke count not sure. A two-stroke sign
+whose bars beyond both of its own hold nothing on the staff is taken as a sign of four, count
+not sure: all four bars are marked and a rest is painted into the two it was found over only.
+Two signs in one bar of the reading (a piano's two staves) are both kept (`others`). An error
+while painting after a sign was painted (`barRepeatsError` "painting stopped") or while
+marking after a paint marks every bar of the page `{"placed": false, "error": true}`; one
+before anything was painted leaves the page as it stands ("not looked for").
+`page.musicxml` holds the rests: the server copies the bars repeated.
+
 ## Licence
 
 GNU Affero General Public License v3.0 (`LICENSE`), because it contains homr,

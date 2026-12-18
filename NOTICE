@@ -348,3 +348,19 @@ Checked against the code.
 26. Usage events (0.7.8): cli.py sets `ORT_DISABLE_TELEMETRY=1` before
     onnxruntime is loaded, unless the caller set it; homr main's process
     inherits it. onnxruntime then sends no usage events to its maker.
+27. Bar repeat signs (0.7.9, `nawtara_reader/bar_repeats.py`): at the
+    start of `homr.main.parse_staffs` (wrapped in page.setup()) the page image
+    homr hands it is searched for the signs that repeat one, two or four bars,
+    with rules on the image (no model). A sign whose bars hold nothing on the
+    staff but the sign is painted over in that image, with a whole-bar rest in
+    each of its bars on its line (for a sign whose four bars were taken from
+    empty bars beside it, in the two it was found over); the others are left
+    as they are. Every sign found is listed in conf.json, and the bars of each
+    sign that could be placed are marked; the server copies the bars repeated.
+    The bar line through a sign, and any column of its box inked over most of
+    the staff's height, are redrawn (a fainter or broken one may be painted
+    out). A sign's bars stop at a bar line closer than 12 spaces to the end of
+    homr's staff: nothing past that bar line is touched. An error while
+    painting stops the paint and the page is read as it stands: every bar is
+    marked for the server to doubt when a sign was already painted. No file of
+    homr is edited.
