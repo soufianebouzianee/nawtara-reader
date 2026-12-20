@@ -55,6 +55,16 @@ LINE_END_SPAN = 12.0           # a line ends at a bar line closer than this (spa
                                # sign is 5.23: they overlap, so the level sits above every margin seen. A real
                                # last bar narrower than this after a sign is taken for margin: not painted,
                                # its count not sure, and doubted with the next line's first bars (mark_bars)
+LINE_INK_SPAN = 8.0            # a stretch at least this wide (spaces), under LINE_END_SPAN, between a bar line and
+                               # the end of homr's staff is a real last bar when LINE_INK_LINES of its five staff
+                               # lines are inked over LINE_INKED of it, each line darker than the paper of the
+                               # spaces beside it by LINE_CONTRAST of the page's ink-to-paper range (a margin is
+                               # blank; a screen's dark edge is dark everywhere, no line stands out of it)
+LINE_CLOSE = 1.5               # and when a bar line stands this close (spaces) to the end of homr's staff: no bar
+                               # line at its end, no bar
+LINE_INK_LINES = 4
+LINE_INKED = 0.8
+LINE_CONTRAST = 0.35
 LINE_FULL = 0.6                # a column dark over this share of the staff's height, and over half of one
 LINE_END = 0.5                 # of its outer spaces' outer halves, is a bar line (the finder may have missed
                                # it): on the cached frames the signs off a bar line reach 0.45 at most, the
@@ -62,6 +72,23 @@ LINE_END = 0.5                 # of its outer spaces' outer halves, is a bar lin
 EXTRA_STROKE = 1.0             # ink this tall (spaces) between a two-stroke sign's dots, none of its strokes,
                                # may be thin strokes of a sign of four: count not sure (two-stroke finds on
                                # the cached frames: 0.84 at most; a four-bar sign's thin outer strokes 1.2)
+FIGURE_GAP = 0.6               # marks above the staff closer than this (spaces) side by side are one piece of print
+FIGURE_ASPECT = 2.0            # a figure over a sign (one or two digits, perhaps in brackets) is no wider than this
+                               # many times its height: 1.45 at most seen (a blurred "(2)"),
+                               # a word is wider (Fine over a sign of ours: 2.65)
+FIGURE_WIDE = 4.0              # nor wider than this (spaces): 3.2 at most seen
+FIGURE_OFF = 1.2               # and its middle no farther than this from the sign's
+FIGURE_BRACKET = 0.45          # a bracket around a figure is no wider than this share of its height
+FIGURE_HIGH = 4.5              # and wholly below a line this high (spaces) above the staff, and below the middle of
+                               # the gap to the staff above (a stem down or a dynamic of that staff is its print):
+                               # ink that reaches that line is no figure. The finder's band stops at this height.
+                               # Figures' tops: 2.8 spaces at most on our pages, 4.26 on a phone photo of a printed
+                               # part; gaps between staves on real pages 5.2-5.8 spaces (piano 3.2)
+HEAD_SPAN = 12.0               # a start repeat this close (spaces) to the start of homr's staff, with no bar line before
+                               # it, opens the line's first bar: clef, key and time stand before it, no bar
+ACROSS_CLEAR = 1.5             # a bar line inside a bar box of the reading, this far (spaces) or more from both its
+                               # edges, says the box is not one printed bar (layout's edges are homr's strokes
+                               # averaged, up to about a space off; the narrowest bar beside a sign is 5.2)
 TRACE = None                   # a list: every candidate stroke and why it was kept or not (study only)
 
 
@@ -247,7 +274,7 @@ def find(gray, staves):
         space = float(np.median([(ys[4] - ys[0]) / 4.0 for _x, ys in grid]))
         if space < 4 or x1 - x0 < space * 6:
             continue
-        top = max(0, int(y0 - space * 4.5))
+        top = max(0, int(y0 - space * FIGURE_HIGH))
         bottom = min(height, int(y1 + space * 1.5))
         left = max(0, int(x0 - space))
         right = min(width, int(x1 + space))
@@ -296,9 +323,21 @@ def find(gray, staves):
             bridge = ((before > 0) & near_after) | ((after > 0) & near_before)
             marks[:, a:b + 1] = bridge[:, None]
         head = x0 - left     # the staff's left end in the band
+        # the middle of the gap to the staff above, column by column (band rows; none: -inf)
+        columns = np.arange(left, right, dtype=np.float64)
+        own_top = np.interp(columns, [x for x, _ys in grid], [ys[0] for _x, ys in grid])
+        ceiling = np.full(len(columns), -np.inf)
+        for other_index, other in enumerate(staves):
+            if other_index == staff_index:
+                continue
+            other_grid = _grid(other)
+            xs = [x for x, _ys in other_grid]
+            bottom_other = np.interp(columns, xs, [ys[4] for _x, ys in other_grid])
+            over = (columns >= xs[0]) & (columns <= xs[-1]) & (bottom_other < own_top)
+            ceiling = np.where(over, np.maximum(ceiling, (bottom_other + own_top) / 2.0 - top), ceiling)
         if TRACE is not None:
             TRACE.append(dict(staff=staff_index, x=-1, why="marks", marks=marks, left=left, top=top, bars=bars))
-        for sign in _signs_in(marks, line_rows, space, bars, head, (staff_index, left), marks & core):
+        for sign in _signs_in(marks, line_rows, space, bars, head, (staff_index, left), marks & core, ceiling):
             sign.update(staff=staff_index, x=round(left + sign["x"], 1), y=round(top + sign["y"], 1),
                         left=None if sign["left"] is None else round(left + sign["left"], 1),
                         right=None if sign["right"] is None else round(left + sign["right"], 1),
@@ -313,7 +352,7 @@ def _note(where, x, why, **more):
         TRACE.append(dict(staff=where[0], x=round(where[1] + x, 1), why=why, **more))
 
 
-def _signs_in(marks, line_rows, space, bars, head, where=(0, 0), shapes=None):
+def _signs_in(marks, line_rows, space, bars, head, where=(0, 0), shapes=None, ceiling=None):
     import cv2
 
     # every mark, for what else stands in the bar
@@ -400,6 +439,7 @@ def _signs_in(marks, line_rows, space, bars, head, where=(0, 0), shapes=None):
         hi = right_bar[0] if right_bar else marks.shape[1]
         clutter_left = clutter_right = 0.0
         nearest_left = None
+        opens = set()       # the middle spaces holding a repeat's dot right of the bar line before the sign (|:)
         for other_index in other:
             if other_index in sign_parts:
                 continue
@@ -413,6 +453,8 @@ def _signs_in(marks, line_rows, space, bars, head, where=(0, 0), shapes=None):
             if _dot(all_stats[other_index][:5], space) and min(abs(oy + oh / 2.0 - (lines[1] + lines[2]) / 2.0),
                                                                abs(oy + oh / 2.0 - (lines[2] + lines[3]) / 2.0)) \
                     <= DOT_SPACE * space and (ox <= lo + REPEAT_DOTS * space or ox + ow >= hi - REPEAT_DOTS * space):
+                if left_bar and ox <= lo + REPEAT_DOTS * space:
+                    opens.add(oy + oh / 2.0 < lines[2])
                 continue    # a repeat sign's dot, beside the bar line (|: or :|)
             if ox + ow / 2.0 < centre:
                 clutter_left += oa
@@ -429,12 +471,10 @@ def _signs_in(marks, line_rows, space, bars, head, where=(0, 0), shapes=None):
         # ink between the dots that is none of the strokes counted (thin strokes of a sign of four, the
         # opening took off): as tall as a stroke, the count is not sure
         extra = _extra_ink(marks, labels, group["parts"], (ld[0], rd[0]), (ld[1], rd[1]), lines, space)
-        figure = False
-        for other_index in other:
-            ox, oy, ow, oh, oa = (int(v) for v in all_stats[other_index][:5])
-            if oy + oh < lines[0] + space * 0.1 and oy > lines[0] - space * 4.2 \
-                    and abs(ox + ow / 2.0 - centre) < space * 1.2 and oh >= space * 0.8 and ow < space * 2:
-                figure = True
+        roof = lines[0] - space * FIGURE_HIGH
+        if ceiling is not None and len(ceiling):
+            roof = max(roof, float(ceiling[min(len(ceiling) - 1, max(0, int(centre)))]))
+        figure = _figure(all_stats, other, lines, centre, space, where, max(0.0, roof))
         found.append({
             "x": centre,
             "y": float(lines[2]),
@@ -444,11 +484,64 @@ def _signs_in(marks, line_rows, space, bars, head, where=(0, 0), shapes=None):
             "left": (left_bar[0] + left_bar[1]) / 2.0 if left_bar and not at_head else None,
             "head": at_head,
             "right": (right_bar[0] + right_bar[1]) / 2.0 if right_bar else None,
+            "opens": len(opens) == 2,      # the bar line before it starts a repeat: a dot in each middle space
             "lo": sign_lo,
             "hi": sign_hi,
             "extra": round(extra, 2),
         })
     return found
+
+
+def _figure(stats, other, lines, centre, space, where=(0, 0), roof=None):
+    """Whether a figure is printed over the sign: a number (a count of times, a series' number) centred above
+    it, not a word. The marks above the staff side by side are joined into one piece of print (letters,
+    digits, a word's dots); the piece over the sign is a figure when, its brackets left out, it is no wider
+    than FIGURE_ASPECT times its height and FIGURE_WIDE, and centred over the sign within FIGURE_OFF (a
+    word, Fine, D.S., a lyric or a volta's bracket, is wider). Only marks wholly below the row FIGURE_HIGH
+    spaces above the staff, and whose middle is below `roof` (that row, or the middle of the gap to the staff
+    above when lower), are looked at: one whose middle is above it is print of what lies above."""
+    if roof is None:
+        roof = lines[0] - space * FIGURE_HIGH
+    above = []
+    for index in other:
+        ox, oy, ow, oh, _oa = (int(v) for v in stats[index][:5])
+        # (its middle under the roof: a figure on a tight page may reach past the middle of the gap to the
+        # staff above, the end of that staff's stem or dynamic does not reach down that far; its top under
+        # the band's own limit, FIGURE_HIGH)
+        if oy + oh < lines[0] + space * 0.1 and oy > lines[0] - space * FIGURE_HIGH + 0.5 and oy + oh / 2.0 > roof:
+            above.append([ox, oy, ox + ow, oy + oh])
+    seeds = [b for b in above if abs((b[0] + b[2]) / 2.0 - centre) < space * 1.2
+             and b[3] - b[1] >= space * 0.8 and b[2] - b[0] < space * 2]
+    if not seeds:
+        return False
+    seed = min(seeds, key=lambda b: abs((b[0] + b[2]) / 2.0 - centre))
+    piece, members = list(seed), [seed]
+    joined = True
+    while joined:
+        joined = False
+        for b in above:
+            if any(b is m for m in members):
+                continue
+            if max(b[0] - piece[2], piece[0] - b[2]) <= FIGURE_GAP * space \
+                    and max(b[1] - piece[3], piece[1] - b[3]) <= FIGURE_GAP * space:
+                piece = [min(piece[0], b[0]), min(piece[1], b[1]), max(piece[2], b[2]), max(piece[3], b[3])]
+                members.append(b)
+                joined = True
+    # a figure printed in brackets ("(2)", a series' number): the brackets are no part of its width. A
+    # bracket: a mark at either end of the piece, as tall as it, thin (FIGURE_BRACKET of its height)
+    inner = sorted(members, key=lambda b: b[0])
+    tall = piece[3] - piece[1]
+
+    def bracket(b):
+        return b[2] - b[0] <= FIGURE_BRACKET * (b[3] - b[1]) and b[3] - b[1] >= 0.8 * tall
+
+    if len(inner) >= 3 and bracket(inner[0]) and bracket(inner[-1]):
+        inner = inner[1:-1]
+    wide = (max(b[2] for b in inner) - min(b[0] for b in inner)) / space
+    off = abs((piece[0] + piece[2]) / 2.0 - centre) / space
+    _note(where, centre, "figure", wide=round(wide, 2), off=round(off, 2), tall=round(tall / space, 2),
+          seeds=len(seeds), brackets=len(inner) < len(members))
+    return wide <= FIGURE_ASPECT * tall / space and wide <= FIGURE_WIDE and off <= FIGURE_OFF
 
 
 def _extra_ink(marks, labels, parts, dots, dot_xs, lines, space):
@@ -502,6 +595,15 @@ def _bars_of(sign):
     lines = sorted(sign.get("barLines") or [])
     start, end = sign["ends"]
     sign["outer"] = []
+    inked = sign.get("inkedEnds") or ()
+
+    def line_end(edge):
+        """Whether the line ends at the bar line at `edge`: closer than LINE_END_SPAN to homr's staff end, and
+        not a real last bar inked past it (LINE_INK_SPAN, found by paint)"""
+        if end - edge >= LINE_END_SPAN * space:
+            return False
+        return not (end - edge >= LINE_INK_SPAN * space and any(abs(edge - b) < 0.5 for b in inked))
+
     if not sign["onBarLine"]:
         lo = sign["left"] if sign["left"] is not None else max(start, x - 4 * space)
         hi = sign["right"] if sign["right"] is not None else min(end, x + 4 * space)
@@ -522,7 +624,7 @@ def _bars_of(sign):
         edge = edges_left[k]
     edge = through
     for k in range(min(half, len(edges_right))):
-        if end - edge < LINE_END_SPAN * space:
+        if line_end(edge):
             break         # the line ends at this bar line: past it is margin (LINE_END_SPAN)
         if edges_right[k] - edge < SPAN_MIN * space:
             break
@@ -534,7 +636,7 @@ def _bars_of(sign):
         sure = False      # ink beside the strokes counted: perhaps a sign of four
     if len(left_spans) < half or len(right_spans) < half:
         sure = counted = False
-        if len(right_spans) < half and end - edge < LINE_END_SPAN * space:
+        if len(right_spans) < half and line_end(edge):
             beyond = half - len(right_spans)    # the line ends: the rest of its bars begin the next
     spans = left_spans + right_spans
     if right_spans and abs(right_spans[-1][1] - end) < 1:
@@ -544,7 +646,7 @@ def _bars_of(sign):
     outer = []
     if counted and half == 1 and len(edges_left) > 1 and len(edges_right) > 1:
         outer = [(edges_left[1], edges_left[0]), (edges_right[0], edges_right[1])]
-        if min(b - a for a, b in outer) < SPAN_MIN * space or end - edges_right[0] < LINE_END_SPAN * space:
+        if min(b - a for a, b in outer) < SPAN_MIN * space or line_end(edges_right[0]):
             outer = []
     sign["outer"] = outer
     return [(a + b) / 2.0 for a, b in spans], sure, through, spans, beyond
@@ -580,6 +682,47 @@ def _full_columns(gray, grid, sign):
     if run:
         found.append((run[0] + run[-1]) / 2.0)
     return found
+
+
+def _inked_ends(gray, grid, sign):
+    """The bar lines of a sign over a bar line, LINE_INK_SPAN to LINE_END_SPAN spaces before the end of homr's
+    staff, past which the staff lines are inked (a real last bar, not margin): see LINE_INK_SPAN."""
+    if not sign.get("onBarLine"):
+        return []
+    space = sign["space"]
+    start, end = sign["ends"]
+    lines = sorted(set(sign.get("barLines") or []))
+    near = [b for b in lines if LINE_INK_SPAN * space <= end - b < LINE_END_SPAN * space]
+    # a real last bar closes at a bar line where homr's staff ends: staff lines that run on past the line's
+    # last bar line with no bar line at their end (ruled paper, a run-on engraving; a frame or a paper
+    # edge in that stretch is no closing line) are margin, however inked
+    if not near or not any(abs(end - b) <= LINE_CLOSE * space for b in lines):
+        return []
+    x0, x1 = int(grid[0][0]), int(grid[-1][0])
+    ys = _lines_at(grid, (x0 + x1) / 2.0)
+    band = gray[max(0, int(ys[0] - space)):int(ys[4] + space), max(0, x0):x1]
+    if band.size == 0:
+        return []
+    paper, ink = float(np.percentile(band, 90)), float(np.percentile(band, 2))
+    level, contrast = (paper + ink) / 2.0, LINE_CONTRAST * (paper - ink)
+    out = []
+    for b in near:
+        columns = range(int(b + 0.5 * space), min(gray.shape[1], int(end - 0.5 * space)))
+        if not len(columns):
+            continue
+        dark = [0] * 5
+        for x in columns:
+            for k, y in enumerate(_lines_at(grid, x)):
+                row = int(round(y))
+                line = gray[max(0, row - 1):row + 2, x]
+                beside = [gray[r, x] for r in (int(round(y - 0.5 * space)), int(round(y + 0.5 * space)))
+                          if 0 <= r < gray.shape[0]]
+                if line.size and beside and float(line.min()) < level \
+                        and min(float(v) for v in beside) - float(line.min()) >= contrast:
+                    dark[k] += 1
+        if sum(d >= LINE_INKED * len(columns) for d in dark) >= LINE_INK_LINES:
+            out.append(b)
+    return out
 
 
 def _clear(gray, grid, span, sign, space):
@@ -637,6 +780,8 @@ def paint(image, staffs, key=None):
                 line = round(min(middle, key=lambda c: abs(c - sign["x"])), 1)
                 signs[k] = dict(sign, onBarLine=True, hiddenLine=line,
                                 barLines=sorted(set(sign.get("barLines") or []) | {line}))
+        for sign in signs:
+            sign["inkedEnds"] = _inked_ends(gray, _grid(grids[sign["staff"]]), sign)
         plans = []
         for sign in signs:
             centres, sure, through, spans, beyond = _bars_of(sign)
@@ -652,7 +797,13 @@ def paint(image, staffs, key=None):
             # from it (a double bar line's second line stands 0.6-0.75 from its first): a bar line
             # _bars_of did not count by, perhaps; the count is not sure
             other = through is not None and any(abs(c - through) > 1.0 * sign["space"] for c in sign.get("keep") or [])
-            plans.append((sign, centres, sure and "hiddenLine" not in sign and not other, through, spans, beyond))
+            # a figure printed over a sign found inside a bar (a count of times, or a series' number over a sign
+            # of one; over a sign of two or four, its "2" or "4": a bar line under it was not seen): what it
+            # stands for is not read, the count not sure. Over a sign centred on a bar line it is its own count
+            # (the "2" a sign of two is printed with), and says nothing against it
+            counted = sign.get("figure") and not sign["onBarLine"]
+            plans.append((sign, centres, sure and "hiddenLine" not in sign and not other and not counted,
+                          through, spans, beyond))
         plans = [(sign, centres, sure, through, spans, beyond,
                   bool(spans) and all(_clear(gray, _grid(grids[sign["staff"]]), span, sign, sign["space"])
                                       for span in spans))
@@ -693,9 +844,10 @@ def _paint_one(image, gray, grids, plans, homr_lines, sign, centres, sure, throu
         return
     if not clear:
         sure = False   # something else in a bar it stands for: nothing painted, its bars doubted
-    # the bar lines inside the staff, to count the sign's bars by: homr's (the finder's own list
-    # holds stems as tall as the staff), and those painted through the signs of two or four bars
-    # on the staff; the strokes of a double bar line are one
+    # the bar lines inside the staff, to count the sign's bars by: homr's, which mark_bars counts by
+    # (homr keeps any stroke at least three units tall: a stem may be among them, paint checks only that
+    # it crosses the middle line), and those painted through the signs of two or four bars on the staff;
+    # the strokes of a double bar line are one
     start, end = sign["ends"]
     seen = [x for x, y in homr_lines if abs(y - _lines_at(grid, x)[2]) < 1.5 * space]
     seen += [plan[3] for plan in plans if plan[0]["staff"] == sign["staff"] and plan[3] is not None]
@@ -703,10 +855,27 @@ def _paint_one(image, gray, grids, plans, homr_lines, sign, centres, sure, throu
     for b in sorted(seen):
         if start + HEAD_STROKES * space < b < end - 1.5 * space and (not inner or b - inner[-1] > space):
             inner.append(b)
+    # the line's closing bar line, when homr's staff runs on past it (more than 1.5 spaces, so that it is
+    # counted above): the last bar line seen on the staff, by homr or the finder, LINE_END_SPAN or closer
+    # to the staff's end. The model's last bar of the line runs on with homr's staff past it
+    # a start repeat that opens the line's first bar, the sign's bar: the first bar line of the staff, before
+    # the sign with no other between, within HEAD_SPAN of homr's staff start (clef, key and time before it)
+    opening = None
+    if sign.get("opens") and sign.get("left") is not None and inner and inner[0] < sign["lo"] \
+            and inner[0] - start <= HEAD_SPAN * space and abs(inner[0] - sign["left"]) <= 1.5 * space \
+            and not any(inner[0] < b < sign["lo"] for b in inner[1:]):
+        opening = inner[0]
+    every = sorted(set(seen) | set(sign.get("barLines") or []))
+    closing = None
+    if inner and every[-1] - inner[-1] <= space and end - inner[-1] < LINE_END_SPAN * space:
+        closing = inner[-1]
     PAINTED[1].append(dict(staff=sign["staff"], slashes=sign["slashes"], onBarLine=sign["onBarLine"],
                            figure=sign["figure"], sure=sure, count=len(centres), painted=clear, next=beyond,
                            bars=[[round(c, 1), round(_lines_at(grid, c)[2], 1)] for c in centres],
-                           barLines=[round(b, 1) for b in inner]))
+                           barLines=[round(b, 1) for b in inner], space=space,
+                           own=None if through is None else round(through, 1),
+                           closing=None if closing is None else round(closing, 1),
+                           opening=None if opening is None else round(opening, 1)))
     if not clear:
         return
     paper = float(np.percentile(region, 90))
@@ -747,7 +916,10 @@ def mark_bars(doc, key, layout_path):
     for, null where none could be told). A bar's place: the staff the sign is on (layout.json's staff
     boxes), and among that staff's bars in reading order, as many before it as bar lines before the
     sign's bar, when as many bars were read on that staff as its bar lines make; or first, the one bar of
-    the staff whose box (layout.json, trust "bar") holds the sign. A sign painted over whose bars cannot
+    the staff whose box (layout.json, trust "bar") holds the sign, unless a bar line homr saw stands inside
+    that box (two printed bars read as one: see _across). A sign placed by the count after such a box was
+    refused is not sure (`boxRefused`), and the bars beside its bars are marked unplaced: the count may be
+    off by one there, and is never copied unsaid. A sign painted over whose bars cannot
     be placed marks every bar of its staff (or of the page) `{"sign", "placed": false}`: the server
     doubts them, never leaves a painted rest unsaid. Bars a sign stands for past the page's last line
     are counted in `barRepeatsNextPage`, for the server's page join to mark the next page's first bars.
@@ -774,6 +946,7 @@ def mark_bars(doc, key, layout_path):
         later = []     # the marks after a sign whose count may be wrong, set over any other (below)
         for number, sign in enumerate(PAINTED[1]):
             places = [None] * len(sign["bars"])
+            refused = False
             if layout and layout.get("frame") and layout.get("staves"):
                 crop, fw, fh = layout["frame"]["crop"], layout["frame"]["width"], layout["frame"]["height"]
                 for k, (x, y) in enumerate(sign["bars"]):
@@ -785,21 +958,55 @@ def mark_bars(doc, key, layout_path):
                     staff_rows[number] = staves[0].get("bars") or []
                     # the bar whose box (layout.json: drawn from the bar lines the model read) holds it
                     boxes = {row.get("index"): row for row in layout.get("bars") or [] if isinstance(row, dict)}
-                    holding = [i for i in staff_rows[number] if i in boxes and boxes[i].get("trust") == "bar"
-                               and boxes[i].get("box") and boxes[i]["box"][0] <= ux <= boxes[i]["box"][2]]
+                    held = [i for i in staff_rows[number] if i in boxes and boxes[i].get("trust") == "bar"
+                            and boxes[i].get("box") and boxes[i]["box"][0] <= ux <= boxes[i]["box"][2]]
+                    # and that is the sign's own bar: no bar line homr saw on the staff stands inside it (a box
+                    # drawn over two printed bars, the one before the sign and the sign's, holds the sign
+                    # too; marked there, a rest read in it would be overwritten by a copy). Not inside: a
+                    # line within ACROSS_CLEAR of the box's edges, the bar line under the sign itself, the
+                    # line's closing bar line that homr's staff runs on past, and the start repeat that opens
+                    # the line's first bar, the sign's (see _paint_one)
+                    lines_x = [crop[0] + b * crop[2] / fw for b in sign["barLines"]
+                               if not any(m is not None and abs(b - m) < 1.0
+                                          for m in (sign.get("own"), sign.get("closing"), sign.get("opening")))]
+                    clear = ACROSS_CLEAR * sign["space"] * crop[2] / fw if sign.get("space") else None
+                    holding = [i for i in held if not _across(boxes[i]["box"], lines_x, clear)]
                     if len(holding) == 1:
                         places[k] = holding[0]
                     elif len(staff_rows[number]) == len(sign["barLines"]) + 1:
                         places[k] = staff_rows[number][sum(1 for b in sign["barLines"] if b < x)]
+                        # a box held it but was refused (a bar line inside): the count may be off by one
+                        # bar where a bar line was missed before the sign and two bars were read as one
+                        refused = refused or len(holding) < len(held)
             if not places or None in places or len(set(places)) != len(places) or places != sorted(places) \
                     or places[-1] - places[0] != len(places) - 1:
                 places = [None] * max(1, len(places))   # all of its bars, side by side, or none
-            sign = dict({k: v for k, v in sign.items() if k != "barLines"}, bars=places, at=sign["bars"])
+            sign = dict({k: v for k, v in sign.items() if k not in ("barLines", "own", "closing", "opening", "space")},
+                        bars=places, at=sign["bars"])
+            if refused and None not in places:
+                # placed by the count after the box that held it was refused: the count is not proved,
+                # so its bars are not copied (sure: false) and the bars beside them are doubted
+                sign.update(sure=False, boxRefused=True)
+                rows_here = staff_rows.get(number) or []
+                beside = [max((i for i in rows_here if i < places[0]), default=None),
+                          min((i for i in rows_here if i > places[-1]), default=None)]
+                for place in beside:
+                    if place in rows and "barRepeat" not in rows[place]:
+                        rows[place]["barRepeat"] = dict(sign=number, placed=False, beside=True)
             signs.append(sign)
             for k, place in enumerate(places):
                 if place in rows:
                     mark = dict(sign=number, of=k, count=sign["count"], sure=sign["sure"],
                                 slashes=sign["slashes"], onBarLine=sign["onBarLine"])
+                    if sign.get("figure"):
+                        # a figure over the sign: what it stands for is not read (the server copies a one-bar
+                        # sign once for it, doubted; one not sure for another cause is left as read)
+                        mark["figure"] = True
+                    if "read" in (rows[place].get("multiRest") or {}):
+                        # a rest of several bars placed in the same bar of the reading (multi_rests.mark: the
+                        # bar line between them missed): which bars the sign stands for is not known. A bar
+                        # only stated near a rest that could not be placed (`stated`) is not that
+                        mark.update(sure=False, multiRest=True)
                     held = rows[place].get("barRepeat")
                     if held and held.get("placed", True) is not False:
                         # two signs in one bar of the reading (the two staves of a piano): both kept
@@ -817,6 +1024,9 @@ def mark_bars(doc, key, layout_path):
             # line that could not be placed. Every bar after it on its own staff and the first bars of
             # the next line are marked unplaced, whatever else marks them (after every sign), for the
             # server to doubt: a wrong guess at the line's end is doubted, never delivered silent
+            # (a line-end sign whose last bar paint counted from the staff lines inked past its bar line,
+            # LINE_INK_SPAN, has `next` 0: when that count is not sure, `wide` alone doubts the next line's
+            # first bar)
             spill = sign.get("next") or 0
             wide = sign.get("onBarLine") and (not sign.get("sure") or (None in places and sign.get("painted", True)))
             if wide:
@@ -849,6 +1059,14 @@ def mark_bars(doc, key, layout_path):
                 _mark_every_bar(doc)   # a sign was painted and its marks are not known: every bar doubted
         except Exception:
             pass   # conf.json then says barRepeatsError, which the server reads as the page doubted
+
+
+def _across(box, lines_x, margin=None):
+    """Whether a bar box (x0, y0, x1, y1) has a bar line inside it, more than `margin` (ACROSS_CLEAR spaces;
+    without the staff's space, a quarter of the box's height) from both its edges."""
+    if margin is None:
+        margin = (box[3] - box[1]) / 4.0
+    return any(box[0] + margin < x < box[2] - margin for x in lines_x)
 
 
 def _mark_every_bar(doc):

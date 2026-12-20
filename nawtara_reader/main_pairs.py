@@ -21,6 +21,10 @@ Nothing short is delivered quietly:
   - the two readings hold different numbers of bars in a system: its bars say `barCounts`. This is
     for the record, not a doubt (the first model miscounts dense piano bars); those bars have no box
     in layout.json, the other lines keep the first model's (0.7.1; 0.7.0 dropped the whole layout);
+  - a staff's line that the two readings begin in another clef or key (where its notes begin; an octave
+    clef is the plain one): every bar of it on that staff says `headerDiffers` ["clef"], ["key"] or both
+    (a staff read in another clef and with no key passed with no doubt). The key is compared on every
+    staff, the clef on every staff but a pair's lower staff (there a clef misread passes as before);
   - a sign the first model read on a staff in a bar and homr main did not: `signsDiffer`, as in 0.6.0;
     a note homr main was not sure has no sign is listed there too, as "<letter>?". In such a bar a quarter
     tone of the first model is written into homr main's note when one note can take it
@@ -434,6 +438,85 @@ def _graft(target, source, staff, f):
     for k, e in enumerate(put):
         target.insert(at + k, e)
     return count
+
+
+def _in_force(measures, upto, staff, tag, whole=False, first=False):
+    """The <clef> or <key> in force on a staff where its notes begin in bar `upto` (whole: after the whole bar):
+    the last one stated before (a clef with no number is staff 1's, a key with no number every staff's), or None.
+    A clef changed after the bar's first note of the staff does not count: it would hide a line begun in another.
+    first: the first one stated up to bar `upto`, whole bars."""
+    found = None
+    for k, m in enumerate(measures[:upto + 1]):
+        for e in m:
+            if not whole and not first and k == upto and e.tag == "note" and _staff(e) == staff:
+                return found
+            if e.tag == "attributes":
+                for c in e.findall(tag):
+                    if (c.get("number") or ("1" if tag == "clef" else str(staff))) == str(staff):
+                        if first:
+                            return c
+                        found = c
+    return found
+
+
+def _clef_name(clef):
+    """Sign and line: an octave clef is the plain one (our model has none, homr main writes one with its pitches)."""
+    return None if clef is None else "".join(clef.findtext(t) or "" for t in ("sign", "line"))
+
+
+def _key_steps(key):
+    """{(step, alteration)} a key gives; no key and a key of no sign are both empty."""
+    if key is None:
+        return frozenset()
+    fifths = key.findtext("fifths")
+    if fifths is not None:
+        f = int(fifths)
+        return frozenset((s, 1.0) for s in "FCGDAEB"[:f]) if f > 0 else frozenset((s, -1.0) for s in "BEADGCF"[:-f])
+    return frozenset(zip((e.text for e in key.findall("key-step")), (float(e.text) for e in key.findall("key-alter"))))
+
+
+def _header_differs(main_measures, main_bars, first_measures, first_bars, staff, clefs=True):
+    """What the two readings of one staff's line put in force differently where the line's notes begin:
+    ["clef"], ["key"], both or none. Where homr main has stated no clef yet, the clef it gets is the first model's
+    first one on the staff (_state_clefs pastes it into bar 1): that one is compared. A clef the first model never
+    states is not compared; nor is any clef when not `clefs`."""
+    a = next((i for i in main_bars if _notes(main_measures[i], staff)), None)
+    b = next((j for j in first_bars if j < len(first_measures) and _notes(first_measures[j], staff)), None)
+    if a is None or b is None:
+        return []
+    out = []
+    ca, cb = (_clef_name(_in_force(ms, at, staff, "clef")) for ms, at in ((main_measures, a), (first_measures, b)))
+    if ca is None:
+        ca = _clef_name(_in_force(first_measures, len(first_measures) - 1, staff, "clef", first=True))
+    if clefs and ca and cb and ca != cb:
+        out.append("clef")
+    if _key_steps(_in_force(main_measures, a, staff, "key")) != _key_steps(_in_force(first_measures, b, staff, "key")):
+        out.append("key")
+    return out
+
+
+HEADERS = True   # record each line's clef and key as both readings have them (`header` on the line's first row)
+
+
+def _header(measures, at, staff, whole=False):
+    """[clef, key] in force on a staff in bar `at` (_in_force), the key as its sorted steps ("B-1")."""
+    clef = _clef_name(_in_force(measures, at, staff, "clef", whole))
+    return [clef, sorted(f"{s}{a:+g}" for s, a in _key_steps(_in_force(measures, at, staff, "key", whole)))]
+
+
+def _header_record(main_measures, main_bars, first_measures, first_bars, staff, before):
+    """For the record only (nothing is doubted from it): the clef and key each reading has where the staff's
+    line begins, and after the whole previous line (`before`: the last bar of it in each reading, or None).
+    {"at": the bar it is written on, main, first, mainBefore, firstBefore}, or None when homr main has no note."""
+    a = next((i for i in main_bars if _notes(main_measures[i], staff)), None)
+    b = next((j for j in first_bars if j < len(first_measures) and _notes(first_measures[j], staff)), None)
+    if a is None:
+        return None
+    out = dict(at=a, main=_header(main_measures, a, staff), first=None if b is None else _header(first_measures, b, staff))
+    pa, pb = before or (None, None)
+    out["mainBefore"] = None if pa is None else _header(main_measures, pa, staff, whole=True)
+    out["firstBefore"] = None if pb is None or pb >= len(first_measures) else _header(first_measures, pb, staff, whole=True)
+    return out
 
 
 def _signed(notes):
@@ -977,6 +1060,9 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     unseen_failed = 0
     qt_jobs = []  # (part, bar, staff, role, the first model's row there): M1
     silent = []  # (part, bar, staff): a staff neither reading holds there
+    header = {}  # (bar, role) -> ["clef"] / ["key"]: the two readings start the staff's line otherwise
+    header_failed = 0
+    record, ends = {}, {}   # (bar, role) -> _header_record; role -> the last bar of its previous line in each reading
     for k, system in enumerate(systems):
         mine = [i for i in range(total) if line[i] == k]
         mm = [i for i in mine if any(_music(m[i]) for m in measures)]
@@ -1029,6 +1115,23 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             gi, w = where[r]
             if any(i == x[0] and r == x[3] for x in mended.get(gi, []) for i in mm):
                 continue
+            # the clef and key each reading has in force where the staff's line begins: one reading's notes
+            # are a third off, or lost the key's signs. A lower staff's clef is not compared: it changes often,
+            # and on the pair pages read, where the two differed there, homr main's clef was the right one
+            if r in system["staves"]:
+                try:   # an extra: an error here leaves the line undoubted, and counted
+                    kinds = _header_differs(measures[gi], mm, first_measures[gi], theirs, w, clefs=r != "lower")
+                except Exception:
+                    kinds, header_failed = [], header_failed + 1
+                for i in mm if kinds else ():
+                    header[(i, r)] = kinds
+                if HEADERS:
+                    try:
+                        got = _header_record(measures[gi], mm, first_measures[gi], theirs, w, ends.get(r))
+                        if got:
+                            record[(got.pop("at"), r)] = got
+                    except Exception:
+                        pass
             s = staff_of[r]
             a = [next((row for row in (first_bars[j].get("staves") or []) if row and row.get("staff") == s), None)
                  for j in vm if j < len(first_bars)]
@@ -1046,6 +1149,9 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                     # M1: bar for bar only (a staff compared whole has no bar to write into)
                     if len(a) == len(b) and a[n] and any(x[1:] in QT_ALTER for x in found):
                         qt_jobs.append((gi, i, w, r, a[n]))
+        if mm:
+            for r in system["staves"]:
+                ends[r] = (mm[-1], theirs[-1] if theirs else None)
 
     # the first model's staff where homr main read none
     grafted = {}
@@ -1130,6 +1236,10 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                            notes=tap.get("notes"), addsUp=adds_up(fits[s], i))
                 if (i, r) in differ:
                     row["signsDiffer"] = differ[(i, r)]
+                if (i, r) in header:
+                    row["headerDiffers"] = header[(i, r)]
+                if (i, r) in record:
+                    row["header"] = record[(i, r)]
                 if (i, r) in added:
                     row["quarterTonesAdded"] = added[(i, r)]
                 if (i, r) in told:
@@ -1168,6 +1278,8 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                           for s in layout.get("staves") or []]
             new_layout = dict(layout, bars=new_bars, staves=new_staves, aligned=True)
     return dict(tree=tree, bars=bars, keys=keys, systems=out_systems, layout=new_layout, signsDiffer=differ_total,
+                headerDiffers=sum(1 for b in bars for r in b["staves"] if r and r.get("headerDiffers")),
+                headerFailed=header_failed,
                 mended=len(grafted), twoParts=two_parts, missing=sum(1 for b in bars if b.get("missing")),
                 barCounts=sum(1 for b in bars if b.get("barCounts")),
                 quarterTonesAdded=sum(len(v) for v in added.values()), quarterTonesFailed=m1_failed,
@@ -1327,6 +1439,10 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
         st["quarterTonesUnseen"] = got["quarterTonesUnseen"]
     if got["quarterTonesUnseenFailed"]:
         st["quarterTonesUnseenFailed"] = got["quarterTonesUnseenFailed"]
+    if got["headerDiffers"]:
+        st["headerDiffers"] = got["headerDiffers"]
+    if got["headerFailed"]:
+        st["headerFailed"] = got["headerFailed"]
     return doc
 
 

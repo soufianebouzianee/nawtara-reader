@@ -297,6 +297,23 @@ Our model's reading stays the yardstick. Nothing short is delivered quietly:
   says `signsDiffer`, as in 0.6.0. A note homr main gave no sign, with less
   than 0.9 for "no sign", is listed there too as its letter and a question
   mark (`E?`): a sign may be there that homr main does not know.
+- A staff's line that the two begin in another clef or key (the clef and key
+  in force where its notes begin; a key of no sign and no key are alike; an
+  octave clef is the plain one) says so on every bar of that line, on that
+  staff (`headerDiffers`: `clef`, `key` or both): one of the two readings has
+  its notes a third off, or lost the key's signs (a staff read in another
+  clef and with no key passed with no doubt). The key is compared on every
+  staff; the clef on every staff but a pair's lower staff, whose clef changes
+  often: on the pair pages read, where the two readings differed on a lower
+  staff's clef, homr main's was the right one. A lower staff's clef misread
+  passes with no doubt, as before. Where homr main states no clef
+  before a line, the clef it will be given (our model's first on that staff)
+  is the one compared. Not compared: a clef or key changed from a line's second
+  bar on, a line our model has no row for on that staff, and the clef of a line
+  where our model states none. For the record only, each line's
+  first row on a staff keeps `header`: the clef and key both readings have
+  where the line begins (`main`, `first`) and after the line before
+  (`mainBefore`, `firstBefore`); nothing is doubted from it.
 
 `conf.json` keeps its shape: per bar and staff `minProb`, `minSignProb` and
 `notes` are homr main's own (the softmax of its decoder's outputs; its rhythm
@@ -440,14 +457,27 @@ null where they could not be told), and marks the bars of each sign it could pla
 (`barRepeat` on their rows of `bars`: `count`, how many bars the sign stands for; `of`, which
 of them this is; `sure`, whether the count is certain; `slashes`, `onBarLine`). Unlike the
 rest of conf.json, the places are taken from `layout.json` (the box of the bar read around
-the sign, else the bar lines before it). A painted sign whose bars cannot be told marks every
+the sign, when none of homr's bar lines stands inside that box, 1.5 spaces or more from both
+its edges, the bar line under the sign, the line's closing bar line and a start repeat opening
+the line's first bar, the sign's, within 12 spaces of the staff's start, left out; else the bar
+lines before it). A sign placed by the bar lines before it after the box that held it was
+refused is not sure (`boxRefused`), and the bars beside its bars are marked
+`{"sign", "placed": false}`. A painted sign whose bars cannot be told marks every
 bar of its staff `{"sign", "placed": false}`, for the server to doubt; an unpainted one whose
 bars cannot be told marks nothing. A sign's bars stop at a bar line closer than 12 spaces to
-the end of homr's staff: the stretch past it is taken for margin. Such a sign stands for fewer
+the end of homr's staff: the stretch past it is taken for margin, unless it is 8 spaces or
+wider, four of its five staff lines stand out inked over most of it, and a bar line stands
+at its end (then it is a bar). Such a sign stands for fewer
 bars on its line than it shows, its count is not sure, `next` on the sign says how many of its
 bars fall on the next line, and nothing past the bar line where its bars stop is touched. A
 sign whose last bar ends where homr's staff ends, with no bar line seen there, is not sure
-either. A sign with `next`, a sign over a bar line whose count is not sure, and a painted sign
+either, nor is a sign found inside a bar with a figure printed above it (a number of one or
+two digits, perhaps in brackets: a count, or a number of a series; or the "2" or "4" of a sign
+of two or four whose bar line was not seen; not a word, and not the "2" over a sign of two
+centred on its bar line, its own count), nor is a sign in a bar of the reading that a rest of
+several bars was also placed in (`multiRest.read`: the bar line between them missed; its mark has
+`multiRest`; a bar only stated near a rest that could not be placed is not one). A figure is looked for wholly below 4.5 spaces above
+the staff and below the middle of the gap to the staff above. A sign with `next`, a sign over a bar line whose count is not sure, and a painted sign
 over a bar line that could not be placed mark, when their staff is known, every bar after
 them on it `{"placed": false, "after": true}` and the next line's first bars `{"placed":
 false, "next": true}`, for the server to doubt. On a page's last line there is no next line:
@@ -464,6 +494,46 @@ while painting after a sign was painted (`barRepeatsError` "painting stopped") o
 marking after a paint marks every bar of the page `{"placed": false, "error": true}`; one
 before anything was painted leaves the page as it stands ("not looked for").
 `page.musicxml` holds the rests: the server copies the bars repeated.
+
+Rests of several bars (`nawtara_reader/multi_rests.py`): a part that rests for several bars
+prints one bar for them, a thick bar on the middle line closed by a short stroke at each end,
+the number of bars over it. The model reads that bar as one bar of rest, or a rest of the wrong
+length, and does not read the number. The shape is found on the page with rules on the image
+(a page read in pairs is not looked at). **What this version delivers:** the bar the shape stands
+in becomes a rest with no number (`<multiple-rest/>`), which the server delivers as one bar and
+doubts, so the bars missing there are said, never hidden. Its number is read with homr main's
+number model, `numbers_v1.onnx` (NOTICE, "homr main's model files"), loaded only when a shape is
+found, once a run: the file named by `NAWTARA_READER_NUMBERS`, else the one in homr main's tree
+(`NAWTARA_READER_PAIR_HOMR`, else vendor/homr-main). The number read is recorded in conf.json and
+not used: no number is taken as sure in this version (`COUNTS_MAY_BE_SURE` off), as a faint digit
+can be lost with nothing on the page to show it. The model's own rests of N bars (a `rest_Nm` it read,
+a shape found there or not) lose their N too: one bar, doubted (`multiRestsModel` and the row's
+`multiRest.model` keep the N read; a number the finder read is the row's `multiRest.count`; the
+record's `done` says "count not used" when a number was read, "count not read" when none was). With it on (not shipped), a number read surely (of
+three reads half a space apart, two or more give it at 0.6 or more and none gives another, and
+the figure over the rest agrees: as many marks side by side as the number has digits, no other
+ink touching them, and as wide as that many digits: the model can lose a digit; a 1 is never
+sure) makes the bar the shape stands in (the bar box of layout.json that holds it) a rest
+of that many bars in `page.musicxml` (`<multiple-rest>N</multiple-rest>`, no note), which the
+server makes N bars. A number not read surely makes the bar a rest with no number
+(`<multiple-rest/>`): the server makes it one bar and doubts it. A shape in
+a bar read with notes too leaves that bar as read with the rest stated, no number: the server
+doubts it. A shape no bar box holds (the bars of that part of its staff not placed, or between two
+boxes) makes no bar longer: the bars it may be in are stated the same way and doubted: the two
+boxes beside it (or both boxes holding it, or a box of notes holding it and its neighbour on the
+rest's side), notes read in them or not. Where the bars of its part of the staff have no box, those are the bar of its estimated place (the bars
+there taken as equally wide) and both its neighbours, notes read in them or not (the model can
+read the rest's own bar as one long note), and the bars read as rests up to three bars from it;
+all of those bars when they are four or fewer. Else, those read with no pitched note or as one long note (the rest can be read as either), else all.
+conf.json lists every shape
+(`multiRests`: where it is, the reads, the figure's width for its height, `count`, `sure`, its bar
+and what was done) and keeps the
+model's own fields of a row it changed (`multiRest.read`). An error is said in `multiRestsError`:
+"not looked for" (finding failed) leaves the page as read, as a reader without the finder
+would; any later failure ("not written", "not finished") has the server doubt every bar, of the
+whole piece when it has several pages. Not covered: rests printed in the old style (separate signs for 2, 3, 4 or 8
+bars) are not found and go out as the model reads them; a number over the server's limit (32) is
+delivered as one bar, doubted.
 
 ## Licence
 

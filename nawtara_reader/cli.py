@@ -42,7 +42,7 @@ from pathlib import Path
 # homr main's process too (it inherits this environment); a value set by the caller is kept
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
-VERSION = "0.7.9"
+VERSION = "0.7.10"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -162,8 +162,10 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
             before = len(main.seconds)
             main_pairs.route(P, main, image, out, xml_name, layout_name, doc)
             doc["seconds"] = dict(seconds(), **({"pair": main.seconds[-1]} if len(main.seconds) > before else {}))
-    from nawtara_reader import bar_repeats   # the bar repeat signs painted over, and their bars
-    bar_repeats.mark_bars(doc, P.PAGE_IMAGE[0] if P.PAGE_IMAGE else None, out / layout_name if layout_name else None)
+    from nawtara_reader import bar_repeats, multi_rests
+    key, layout_path = P.PAGE_IMAGE[0] if P.PAGE_IMAGE else None, out / layout_name if layout_name else None
+    multi_rests.mark(doc, key, out / xml_name, layout_path)   # the rests of several bars found, into the reading
+    bar_repeats.mark_bars(doc, key, layout_path)   # the bar repeat signs painted over, and their bars
     tmp = out / (conf_name + ".tmp")
     tmp.write_text(json.dumps(doc))
     tmp.replace(out / conf_name)

@@ -410,7 +410,14 @@ def setup(threads, verbose=False):
     import homr.staff_regions as SR
     _parse_staffs = M.parse_staffs
     def parse_staffs(debug, staffs, image, config, selected_staff=-1):
-        from . import bar_repeats   # its signs painted over before the model reads (bar_repeats.paint)
+        from . import bar_repeats, multi_rests
+        # rests of several bars and their numbers, on the page as printed (multi_rests.look); a page read
+        # in pairs is not looked at
+        if PLAN:
+            multi_rests.FOUND.clear()
+        else:
+            multi_rests.look(image, staffs, PAGE_IMAGE[0] if PAGE_IMAGE else None)
+        # the bar repeat signs painted over before the model reads (bar_repeats.paint)
         bar_repeats.paint(image, staffs, PAGE_IMAGE[0] if PAGE_IMAGE else None)
         if not PLAN:
             def whole():

@@ -109,7 +109,9 @@ folder given with --pair-homr). The files, with the SHA-256 of each unpacked
       6ed36640db4ef5d223098b6d5efe4eda97c66b24a2c72faab8a018c749003a8d
 
 The first two are homr's staff model, its checkpoint 617; they are used as homr
-publishes them, unchanged. The segmentation file is the same file homr 0.7.0
+publishes them, unchanged. The reader itself also reads numbers_v1.onnx, as homr
+main publishes it, for the number over a rest of several bars (README, "Rests of
+several bars"). The segmentation file is the same file homr 0.7.0
 uses (next section). homr publishes its weights under the AGPL-3.0 (homr's
 LICENSE_FAQ.md). None of these files is in this repository.
 
@@ -360,7 +362,21 @@ Checked against the code.
     The bar line through a sign, and any column of its box inked over most of
     the staff's height, are redrawn (a fainter or broken one may be painted
     out). A sign's bars stop at a bar line closer than 12 spaces to the end of
-    homr's staff: nothing past that bar line is touched. An error while
+    homr's staff, unless the staff lines past it are inked and closed by a bar
+    line: nothing past that bar line is touched. An error while
     painting stops the paint and the page is read as it stands: every bar is
     marked for the server to doubt when a sign was already painted. No file of
     homr is edited.
+28. Rests of several bars (0.7.10, `nawtara_reader/multi_rests.py`): at the
+    start of `homr.main.parse_staffs` (wrapped in page.setup(), not on a page read in
+    pairs) the page image homr hands it is searched for rests of several bars,
+    with rules on the image, and the number over each one found is read with
+    homr main's number model, numbers_v1.onnx, cropped and decoded as homr
+    main's `homr/number_recognition.py` does (the crop also turned to the
+    staff's slope). After the page is read the reading is changed: the bar the
+    rest stands in is made a rest with no number (delivered as one bar,
+    doubted), and where its bar is not known the bars it may be in are stated
+    the same way; a rest of several bars the model read itself loses its
+    number too. In this version no number is used (`COUNTS_MAY_BE_SURE` off):
+    the numbers read are recorded in conf.json. The image is not changed. No
+    file of homr is edited.
