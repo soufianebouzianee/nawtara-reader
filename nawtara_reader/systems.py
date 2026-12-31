@@ -19,7 +19,8 @@ And where the picture ends inside a page's last line, or begins inside its first
 And a row of ledger lines, or print that shows through, taken for a staff is dropped before anything is joined (ledgers).
 Where homr 0.7.0 and the small model agree, nothing changes, but for one case: both call two staves apart
 between which three bar lines or more run on (their margin is worn or covered). Where they differ, the picture decides; a
-page on which it does not back either answer everywhere stays as homr 0.7.0 has it (settle).
+page on which it does not back either answer everywhere stays as homr 0.7.0 has it (settle). A line at the
+left that runs on past the system is a screenshot's frame and backs nothing (pairs.framed, 0.7.12).
 """
 import importlib.util
 import sys
@@ -127,11 +128,12 @@ def _plain(says):
     return out
 
 
-def _joined(grey, above, below, ends=False):
+def _joined(grey, above, below, ends=False, frame=False):
     """Whether the picture shows two staves as one system: the line at their left end, or two bar lines or
     more that run on between them (a left line cut off or worn away). ends: that line counts only where both
-    staves begin near it: a staff followed too far left ends at the paper's edge, which is a line too."""
-    left = not ends or abs(above.min_x - below.min_x) <= ENDS * min(above.average_unit_size, below.average_unit_size)
+    staves begin near it: a staff followed too far left ends at the paper's edge, which is a line too.
+    frame: the line runs on past the system (pairs.framed) and tells nothing."""
+    left = not frame and (not ends or abs(above.min_x - below.min_x) <= ENDS * min(above.average_unit_size, below.average_unit_size))
     return left and pairs.joined_at_left(grey, above, below) or len(bar_lines.through(grey, above, below)) >= 2
 
 
@@ -174,11 +176,11 @@ def settle(multi, grey, relations, predictions, group):
     apart = [k for k, (a, b) in enumerate(zip(ours, model)) if (a == APART) != (b == APART)]
     record["asked"] = sum(1 for a, b in zip(ours, model) if a != b)
     for k in apart:
-        p = answers[k][1]
+        p, join = answers[k][1], model[k] != APART
         if model[k] != APART and len(bar_lines.through(grey, staves[k], staves[k + 1], whole=True)) >= 2:
             continue   # bar lines that run on tell it alone: the margin the small model looks at may be worn or covered
-        if (p if model[k] == APART else 1 - p) < SURE or \
-                _joined(grey, staves[k], staves[k + 1], ends=model[k] != APART) != (model[k] != APART):
+        frame = join and pairs.framed(grey, staves, *next(run for run in _runs(model) if run[0] <= k < run[1]))
+        if (1 - p if join else p) < SURE or _joined(grey, staves[k], staves[k + 1], ends=join, frame=frame) != join:
             return multi, record
     for first, last in _runs(model):
         if last - first >= 2 and model[first:last] != ours[first:last]:
@@ -360,16 +362,34 @@ def regroup(live, grey, relations, predictions, staff_map, HM, separate=None):
         marks["stavesFilled"] = filled
     if shape(multi) != shape(live) and not (separate and handed_alike(live, multi, separate)):
         marks["groupedTwoWays"] = ["systems"]
+        marks["systemsChanged"] = dict(of=len(multi), lines=changed(live, multi))
     short = cut(multi, grey.shape[0]) if grey is not None else 0
     if short:
         marks["systemsCut"] = short
     return multi, marks
 
 
+def changed(live, multi):
+    """Which systems of `multi` (their numbers) homr did not have itself: other staves, or other pairs of them."""
+    def made(m):
+        return tuple(tuple(map(id, getattr(s, "_pair", None) or (s,))) for s in m.staffs)
+    own = {made(m) for m in live}
+    return [k for k, m in enumerate(multi) if made(m) not in own]
+
+
 def mark(doc):
-    """The page's `staves.groupedTwoWays` on every bar of conf.json too: bars keep it when pages are put together."""
-    for bar in doc["bars"] if doc["staves"].get("groupedTwoWays") else ():
-        bar["groupedTwoWays"] = True
+    """The page's `staves.groupedTwoWays` on the bars of conf.json too: bars keep it when pages are put together.
+    Only on the systems that were put together otherwise (`systemsChanged`), where the page's bars begin as many
+    lines as it has systems; on every bar where they do not, or where a line of the page is not in the reading."""
+    why, bars = doc["staves"].get("groupedTwoWays"), doc["bars"]
+    if not why:
+        return
+    new, number, starts = doc["staves"].get("systemsChanged") or {}, -1, [k == 0 or bool(b.get("startsStaff")) for k, b in enumerate(bars)]
+    some = list(why) == ["systems"] and new.get("lines") and sum(starts) == new.get("of")
+    for bar, first in zip(bars, starts):
+        number += first
+        if not some or number in new["lines"]:
+            bar["groupedTwoWays"] = True
 
 
 def lost(given, kept):

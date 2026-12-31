@@ -406,8 +406,10 @@ Checked against the code.
     process, over homr 0.7.0. Where the two differ, homr main's is taken when it
     gives it 0.9 or more and the picture backs it (the line at the left end,
     bar lines that run on between two staves), or when two bar lines or more run
-    on there; else homr 0.7.0's groups stay. Two staves both call apart are one
-    system when three bar lines or more run on between them.
+    on there; else homr 0.7.0's groups stay. A line at the left end that runs on
+    past the system's outer staves backs nothing: it is the frame of a screenshot
+    or the edge of a sheet (0.7.12, `pairs.framed`). Two staves both call apart
+    are one system when three bar lines or more run on between them.
     A system that holds one staff less than half the page's systems or more is
     then looked at where they have it, and the staff is put back when homr's
     staff map shows its lines there (`pairs.complete`). A page whose systems
@@ -418,12 +420,15 @@ Checked against the code.
     inside, is counted there too (`systemsCut`).
     The parts of a page of several parts of one staff are kept in step line by
     line, with silent bars where one reads fewer (`nawtara_reader/part_lines.py`,
-    `unpaired`), and every part's bars are in conf.json, not the first one's alone.
+    `unpaired`) and without the bars of a reading that ran away, over 16 on one line
+    and over three times those of any other part (0.7.12), and every part's bars are in conf.json, not the first one's alone.
     Before all this a staff homr found less than three staff spaces from a
     wider one, beginning and ending well inside it, is left out: ledger lines,
     or print that shows through (`ledgerLines`).
     A page whose staves are grouped otherwise than homr 0.7.0 groups them, or of
-    which homr leaves a line out, says so (`groupedTwoWays`): doubt every bar.
+    which homr leaves a line out, says so (`groupedTwoWays`): doubt every bar
+    that carries it, those of the lines grouped otherwise (`systemsChanged`, 0.7.12),
+    or all where a line is left out or the lines cannot be counted.
     Not where homr reads the same single staves from both groupings, as it takes
     systems of unequal size apart itself (`homr/staff_parsing.py`, called on both).
     `homr.main.load_and_preprocess_predictions` is wrapped to keep homr's

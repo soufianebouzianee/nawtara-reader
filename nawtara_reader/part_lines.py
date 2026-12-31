@@ -10,13 +10,41 @@ pairs.join.)
 level() puts silent bars at the end of a line into the parts that read fewer bars there, and conf_rows() writes,
 as for a page read in pairs, `staves` on every bar (a row per part, None where the part has no bar of its own)
 and `unpaired` on every bar of a line whose parts do not hold as many bars. Which of them is right is not known:
-the server doubts them all."""
+the server doubts them all. A part whose reading of a line ran away (RUNAWAY) keeps as many bars there as the
+others hold, so the page does not end in bars of silence (0.7.12)."""
+import copy
 import json
 import xml.etree.ElementTree as ET
 from fractions import Fraction
 from pathlib import Path
 
 from . import pairs
+
+
+# More bars than a printed line holds, and over three times those of any other part: homr wrote on and on.
+RUNAWAY = 16
+
+
+def ran_away(held):
+    """(the part whose reading of a line ran away, the most bars another part holds there), or None."""
+    k = max(range(len(held)), key=held.__getitem__)
+    others = max(held[:k] + held[k + 1:])
+    return (k, others) if held[k] > RUNAWAY and held[k] > 3 * others > 0 else None
+
+
+def _restate(bar, left):
+    """The key, time and clef stated in bars left out (`left`: tag, element), at the start of the next bar kept,
+    where that one states none of its kind."""
+    said = {e.tag for a in bar.findall("attributes") for e in a}
+    more = [copy.deepcopy(left[tag]) for tag in ("key", "time", "clef") if tag in left and tag not in said]
+    if not more:
+        return
+    holder = bar.find("attributes")
+    if holder is None:
+        holder = ET.Element("attributes")
+        bar.insert(1 if bar.find("print") is bar[0] else 0, holder) if len(bar) else bar.append(holder)
+    order = ("divisions", "key", "time", "staves", "part-symbol", "instruments", "clef")
+    holder[:] = sorted([*holder, *more], key=lambda e: order.index(e.tag) if e.tag in order else len(order))
 
 
 def role(k):
@@ -59,7 +87,7 @@ def level(root, part_rows):
     line's end. part_rows: page.PART_ROWS. Returns None for a page of one part or with a part of two staves, else dict(rows: per part,
     per bar, what the model read there, None for a bar put in; place: where each bar of part 1 went;
     counts: per bar None, or how many each part holds on its line where they differ; known: whether every
-    part's rows are its bars')."""
+    part's rows are its bars'; cut: how many bars were left out)."""
     parts = root.findall("part")
     if len(parts) < 2 or any((p.findtext("measure/attributes/staves") or "1") != "1" for p in parts):
         return None
@@ -72,16 +100,25 @@ def level(root, part_rows):
     if len({max(line, default=-1) for line in lines}) > 1:   # which line is which cannot be told: the page is one
         lines = [[0] * len(line) for line in lines]
     divisions = [pairs._divisions(p) for p in parts]
-    new, told, counts = [[] for _ in parts], [[] for _ in parts], []
+    new, told, counts, cut, left = [[] for _ in parts], [[] for _ in parts], [], 0, [{} for _ in parts]
 
     def put(k, bar, row=None):
+        if row is not None and left[k]:
+            _restate(bar, left[k])
+            left[k] = {}
         new[k].append(bar)
         told[k].append(row)
 
     for number in range(max(max(line, default=-1) for line in lines) + 1):
         here = [_by_music(bars[k], [i for i, line in enumerate(lines[k]) if line == number]) for k in everyone]
         held = [len(music) for music, _after in here]
-        first = len(new[0])
+        first, differ = len(new[0]), {role(k): held[k] for k in everyone} if len(set(held)) > 1 else None
+        away = ran_away(held)
+        if away:
+            long, most = away
+            out = [i for empty, i in here[long][0][most:] for i in (*empty, i)] + here[long][1]
+            here[long], held[long], cut = (here[long][0][:most], []), most, cut + len(out)
+            stated = {e.tag: e for i in out for a in bars[long][i].findall("attributes") for e in a if e.tag in ("key", "time", "clef")}
         for n in range(max(held) + 1):
             empty = [here[k][0][n][0] if n < held[k] else here[k][1] if n == held[k] else [] for k in everyone]
             for k in everyone:
@@ -99,7 +136,8 @@ def level(root, part_rows):
                     continue
                 source = bars[like][here[like][0][n][1]]
                 put(k, _silent(source, Fraction(pairs._put(ET.Element("m"), source, 1, 1, 0), divisions[like]), divisions[k]))
-        differ = {role(k): held[k] for k in everyone} if len(set(held)) > 1 else None
+        if away:   # for its next line
+            left[long] = stated
         counts += [differ] * (len(new[0]) - first)
     where = {id(bar): i for i, bar in enumerate(bars[0])}
     place = {where[id(bar)]: i for i, bar in enumerate(new[0]) if id(bar) in where}
@@ -107,7 +145,7 @@ def level(root, part_rows):
         part[:] = mine
         for n, bar in enumerate(mine, 1):
             bar.set("number", str(n))
-    return dict(rows=told, place=place, counts=counts, known=all(known))
+    return dict(rows=told, place=place, counts=counts, known=all(known), cut=cut)
 
 
 def conf_rows(bars, levelled, fits, adds_up):
@@ -159,11 +197,11 @@ def of_page(xml_path, layout_path, part_rows):
     Returns what level() returns."""
     tree = ET.parse(xml_path)
     levelled = level(tree.getroot(), part_rows)
-    if levelled is None or all(row is not None for rows in levelled["rows"] for row in rows):
+    if levelled is None or not levelled["cut"] and all(row is not None for rows in levelled["rows"] for row in rows):
         return levelled
     ET.indent(tree)
     tree.write(xml_path, encoding="UTF-8", xml_declaration=True)
-    if None in levelled["rows"][0] and layout_path is not None and Path(layout_path).is_file():
+    if (None in levelled["rows"][0] or levelled["cut"]) and layout_path is not None and Path(layout_path).is_file():
         layout = lay_out(json.loads(Path(layout_path).read_text()), levelled)
         Path(layout_path).write_text(json.dumps(layout))
     return levelled

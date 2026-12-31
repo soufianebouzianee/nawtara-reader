@@ -431,8 +431,11 @@ page of four voices or two pianos is read whole. `conf.json` says so
 (`staves.regrouped`, `stavesFilled`, `staffParts`), and the bars of a system with
 staves that were found and not read carry how many (`bars[].partsLeftOut`).
 Every page grouped otherwise than homr 0.7.0 groups it, or of which a line is left
-out, holds `staves.groupedTwoWays` (what happened, a list) and the same mark on every
-bar (`bars[].groupedTwoWays`): doubt them all. A page of which homr reads the same single
+out, holds `staves.groupedTwoWays` (what happened, a list) and the same mark on its
+bars (`bars[].groupedTwoWays`): doubt those. From 0.7.12 only the bars of the systems
+grouped otherwise have it (`staves.systemsChanged`: which `lines`, `of` how many), every
+bar where a line is left out or the bars do not tell their line; and a line at the left
+end that runs on past the staves, a screenshot's frame, joins nothing. A page of which homr reads the same single
 staves from both groupings does not.
 
 From 0.7.11, a piano page on which homr main's reading and our model's cannot be

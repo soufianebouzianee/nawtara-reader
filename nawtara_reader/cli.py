@@ -42,7 +42,7 @@ from pathlib import Path
 # homr main's process too (it inherits this environment); a value set by the caller is kept
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
-VERSION = "0.7.11"
+VERSION = "0.7.12"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -144,10 +144,13 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
             levelled = part_lines.of_page(out / xml_name, out / layout_name if layout_name else None, P.PART_ROWS)
         except Exception as e:   # an extra: the page as homr wrote it
             uneven = type(e).__name__
-        if conf and levelled and None in levelled["rows"][0]:   # bars were put into part 1: what counts its bars follows
+        if conf and levelled and (None in levelled["rows"][0] or levelled["cut"]):   # bars put into part 1, or left out: what counts them follows
             conf = dict(conf, rows=[row or {} for row in levelled["rows"][0]], measures=len(levelled["rows"][0]),
                         segments=len(levelled["rows"][0]) if conf["segments"] == conf["measures"] else conf["segments"])
-            for row in (P.SIGNATURES[0] if P.SIGNATURES else None) or []:
+            stated = (P.SIGNATURES[0] if P.SIGNATURES else None) or []
+            if levelled["cut"]:
+                stated[:] = [row for row in stated if row["bar"] in levelled["place"]]
+            for row in stated:
                 row["bar"] = levelled["place"].get(row["bar"], row["bar"])
         bars = P.bar_rows(out / xml_name, conf)
         if levelled:
@@ -164,7 +167,7 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
                     **({"clefs": P.CLEFS[0].record, "clefSeconds": round(P.CLEFS[0].seconds, 2)}
                        if P.CLEFS and P.CLEFS[0].record else {}),
                     **({"groupedIgnored": P.STAFFS[0]["groupedIgnored"]} if P.STAFFS and P.STAFFS[0].get("groupedIgnored") else {}),
-                    **({k: P.STAFFS[0][k] for k in ("groupedTwoWays", "regrouped", "staffParts", "stavesFilled", "systemsCut", "ledgerLines") if P.STAFFS[0].get(k)} if P.STAFFS else {})),
+                    **({k: P.STAFFS[0][k] for k in ("groupedTwoWays", "systemsChanged", "regrouped", "staffParts", "stavesFilled", "systemsCut", "ledgerLines") if P.STAFFS[0].get(k)} if P.STAFFS else {})),
         aligned=bool(conf and conf["segments"] == len(bars) and (levelled is None or levelled["known"])),
         measures=conf["measures"] if conf else len(bars),
         segments=conf["segments"] if conf else None,

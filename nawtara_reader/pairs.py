@@ -206,14 +206,18 @@ def joined_at_left(grey, above, below):
     """Whether a line at the left end joins two staves one over the other (homr's staves, or a pair's two
     merged): a straight stroke near their left ends, from LEFT_PAST spaces inside the one to as far inside
     the other, with no break over LEFT_BREAK spaces and ink in LEFT_INK of its rows."""
-    import numpy as np
     unit = float(min(above.average_unit_size, below.average_unit_size))
     if below.min_y - above.max_y < 2 * unit:
         return True   # no room between them to tell: left as homr has them
-    top = max(0, int(round(above.max_y - LEFT_PAST * unit)))
-    bottom = min(grey.shape[0], int(round(below.min_y + LEFT_PAST * unit)))
-    left = max(0, int(min(above.min_x, below.min_x) - LEFT_REACH * unit))
-    right = min(grey.shape[1], int(max(above.min_x, below.min_x) + LEFT_REACH * unit) + 1)
+    return _stroke(grey, above.max_y - LEFT_PAST * unit, below.min_y + LEFT_PAST * unit,
+                   min(above.min_x, below.min_x), max(above.min_x, below.min_x), unit)
+
+
+def _stroke(grey, top, bottom, near, far, unit):
+    """Whether one straight stroke runs from row `top` to row `bottom` within LEFT_REACH spaces of near..far."""
+    import numpy as np
+    top, bottom = max(0, int(round(top))), min(grey.shape[0], int(round(bottom)))
+    left, right = max(0, int(near - LEFT_REACH * unit)), min(grey.shape[1], int(far + LEFT_REACH * unit) + 1)
     height, width, side = bottom - top, right - left, int(round(4 * unit))
     if height < 2 or width < 1:
         return False
@@ -233,6 +237,25 @@ def joined_at_left(grey, above, below):
             if max(on[0], height - 1 - on[-1], np.diff(on).max() - 1) <= LEFT_BREAK * unit:
                 return True
     return False
+
+
+FRAME_NEAR, FRAME_FAR = 1.5, 4.5   # staff spaces past the outer staff where a frame still runs and a brace's hook has ended
+FRAME_ROOM = 1.5                   # staff spaces of that which must be there to tell
+
+
+def framed(grey, staves, first, last):
+    """Whether the line at the left of the staves first..last is not shown to be their own: it runs on above
+    the first or below the last (a screenshot's frame, the edge of a window or a sheet), or the picture ends so
+    near to both that there is no telling. A system's line ends with its outer staves."""
+    unit, seen = float(min(s.average_unit_size for s in staves[first:last + 1])), []
+    a, b = staves[first], staves[last]
+    over = staves[first - 1].max_y + FRAME_NEAR * unit if first else 0
+    under = staves[last + 1].min_y - FRAME_NEAR * unit if last + 1 < len(staves) else grey.shape[0]
+    for staff, top, bottom in ((a, max(over, a.min_y - FRAME_FAR * unit), a.min_y - FRAME_NEAR * unit),
+                               (b, b.max_y + FRAME_NEAR * unit, min(under, b.max_y + FRAME_FAR * unit))):
+        if bottom - top >= FRAME_ROOM * unit:
+            seen.append(_stroke(grey, top, bottom, staff.min_x, staff.min_x, unit))
+    return any(seen) or not seen
 
 
 def untie(multi, grey, group):
