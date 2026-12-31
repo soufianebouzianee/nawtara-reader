@@ -21,7 +21,8 @@ What this driver does to homr, and only this (homr's files are not edited; NOTIC
   - it listens. The decoder session is wrapped to keep, for each step, the softmax of the rhythm,
     pitch and lift outputs homr takes the arg max of; `PartBuilder.note` and the builder's other
     handlers are wrapped to remember which symbol became which note and measure; `write_part` is
-    wrapped to list, per measure and staff, the lowest of those probabilities. Every value is
+    wrapped to list, per measure and staff, the lowest of those probabilities, and which time
+    signatures were read (`time_rows`); the number model's probabilities are kept for those. Every value is
     handed on unchanged: main.musicxml is what homr alone writes.
 """
 import json
@@ -92,6 +93,8 @@ class Heard:
         self.notes = {}      # id(model note) -> (note, symbol)
         self.others = {}     # id(model measure) -> (measure, [symbols that are no note])
         self.parts = []      # per part written: per measure, per staff, the row
+        self.times = []      # per part written: the time signatures read, and whether the first was not (time_rows)
+        self.numbers = []    # the number model's readings of the staff being read, call by call
         self.staves = 0      # staff images read
 
     def reset(self):
@@ -99,6 +102,8 @@ class Heard:
         self.notes.clear()
         self.others.clear()
         self.parts.clear()
+        self.times.clear()
+        self.numbers.clear()
         self.staves = 0
 
 
@@ -128,6 +133,7 @@ def install(heard):
     import homr.main as M
     import homr.music_xml.builder as B
     import homr.music_xml_generator as G
+    import homr.number_recognition as N
     import homr.transformer.decoder_inference as D
 
     _init = D.ScoreDecoder.__init__
@@ -175,9 +181,34 @@ def install(heard):
                 self.handlers[kind] = listen(kind, handler)
     B.PartBuilder.__init__ = builder
 
+    _numbers, _read = N.read_numbers, N.NumberReader.read
+
+    def read(self, crops):
+        out = _read(self, crops)
+        heard.numbers.append(out)
+        return out
+    N.NumberReader.read = read
+
+    def read_numbers(gray, symbols, staff):
+        heard.numbers.clear()
+        times = [(s, s.rhythm.split("/")[1]) for s in symbols
+                 if s.rhythm.startswith("timeSignature/") and N._symbol_x(s) is not None]
+        out = _numbers(gray, symbols, staff)
+        if heard.numbers and len(heard.numbers[0]) == len(times):   # the signatures are its first call
+            for (s, lower), reading in zip(times, heard.numbers[0]):
+                s.figures = (round(float(reading.probability_time_signature), 4), lower)
+        return out
+    for module in (N, *(m for name, m in sys.modules.items() if name.startswith("homr."))):
+        if getattr(module, "read_numbers", None) is _numbers:
+            module.read_numbers = read_numbers
+
     _write = G.write_part
 
     def write_part(part):
+        try:
+            heard.times.append(time_rows(part, heard))
+        except Exception:
+            heard.times.append(None)
         try:
             heard.parts.append([measure_rows(m, heard) for m in part.measures])
         except Exception:
@@ -185,6 +216,27 @@ def install(heard):
         return _write(part)
     G.write_part = write_part
     return M
+
+
+def time_rows(part, heard):
+    """{"invented": the first measure states a time homr read nowhere (its builder writes one from the
+    measures' lengths when the page begins with none), "read": [{"bar", "prob": the decoder's, "upper",
+    "lower", "p": both figures as its number model read them, "seen": the lower figure the decoder read
+    by itself}]}. "upper" is None where the number model read none: the builder filled it in."""
+    import homr.music_xml.model as m
+    read = []
+    for bar, measure in enumerate(part.measures):
+        for s in (heard.others.get(id(measure)) or (None, []))[1]:
+            if not s.rhythm.startswith("timeSignature"):
+                continue
+            upper, lower = s.rhythm[len("timeSignature"):].split("/")
+            prob = conf_of(s)
+            p, seen = getattr(s, "figures", (None, lower))
+            read.append(dict(bar=bar, prob=None if prob is None else round(prob, 4), upper=upper or None,
+                             lower=lower, p=p, seen=seen))
+    first = part.measures[0] if part.measures else None
+    stated = first is not None and any(isinstance(item, m.Time) for item in first.items)
+    return dict(invented=stated and not any(r["bar"] == 0 for r in read), read=read)
 
 
 def conf_of(symbol):
@@ -267,7 +319,7 @@ def read(M, heard, image, out):
         return "PyTorch was imported"
     if not xml.is_file():
         return "homr main wrote no MusicXML"
-    (out / "taps.json").write_text(json.dumps(dict(parts=heard.parts, staves=heard.staves)))
+    (out / "taps.json").write_text(json.dumps(dict(parts=heard.parts, times=heard.times, staves=heard.staves)))
     return None
 
 

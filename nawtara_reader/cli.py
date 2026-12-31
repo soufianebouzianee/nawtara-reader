@@ -42,7 +42,7 @@ from pathlib import Path
 # homr main's process too (it inherits this environment); a value set by the caller is kept
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
-VERSION = "0.7.10"
+VERSION = "0.7.11"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -135,7 +135,24 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
     and layout.json; conf.json is still written last."""
     conf = P.MEASURES[0] if P.MEASURES else None
     joined = P.JOINED[0] if P.JOINED else None
-    bars = P.joined_bar_rows(out / xml_name, joined) if joined else P.bar_rows(out / xml_name, conf)
+    levelled = uneven = None
+    if joined:
+        bars = P.joined_bar_rows(out / xml_name, joined)
+    else:
+        from nawtara_reader import part_lines   # several parts of one staff: kept in step, every part's bars told (0.7.11)
+        try:
+            levelled = part_lines.of_page(out / xml_name, out / layout_name if layout_name else None, P.PART_ROWS)
+        except Exception as e:   # an extra: the page as homr wrote it
+            uneven = type(e).__name__
+        if conf and levelled and None in levelled["rows"][0]:   # bars were put into part 1: what counts its bars follows
+            conf = dict(conf, rows=[row or {} for row in levelled["rows"][0]], measures=len(levelled["rows"][0]),
+                        segments=len(levelled["rows"][0]) if conf["segments"] == conf["measures"] else conf["segments"])
+            for row in (P.SIGNATURES[0] if P.SIGNATURES else None) or []:
+                row["bar"] = levelled["place"].get(row["bar"], row["bar"])
+        bars = P.bar_rows(out / xml_name, conf)
+        if levelled:
+            part_lines.conf_rows(bars, levelled, [P.metre_fit(out / xml_name, "1", k) for k in range(len(levelled["rows"]))],
+                                 P.adds_up)
     import onnxruntime
     doc = dict(
         reader="nawtara-reader", version=VERSION,
@@ -146,8 +163,9 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
                     pairedByGap=len(P.STAFFS[0].get("paired_by_gap", [])) if P.STAFFS else 0,
                     **({"clefs": P.CLEFS[0].record, "clefSeconds": round(P.CLEFS[0].seconds, 2)}
                        if P.CLEFS and P.CLEFS[0].record else {}),
-                    **({"groupedIgnored": P.STAFFS[0]["groupedIgnored"]} if P.STAFFS and P.STAFFS[0].get("groupedIgnored") else {})),
-        aligned=bool(conf and conf["segments"] == len(bars)),
+                    **({"groupedIgnored": P.STAFFS[0]["groupedIgnored"]} if P.STAFFS and P.STAFFS[0].get("groupedIgnored") else {}),
+                    **({k: P.STAFFS[0][k] for k in ("groupedTwoWays", "regrouped", "staffParts", "stavesFilled", "systemsCut", "ledgerLines") if P.STAFFS[0].get(k)} if P.STAFFS else {})),
+        aligned=bool(conf and conf["segments"] == len(bars) and (levelled is None or levelled["known"])),
         measures=conf["measures"] if conf else len(bars),
         segments=conf["segments"] if conf else None,
         bars=bars,
@@ -155,6 +173,11 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
         rows=conf["rows"] if conf else None,
         seconds=seconds(),
     )
+    if uneven:
+        doc["staves"]["partLinesError"] = uneven
+    if levelled:
+        doc["staves"].update(parts=part_lines.listed(levelled),
+                             unpaired=len({id(c) for c in levelled["counts"] if c}))
     if joined:
         P.joined_conf(doc, joined)
         if main is not None:
@@ -162,7 +185,12 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
             before = len(main.seconds)
             main_pairs.route(P, main, image, out, xml_name, layout_name, doc)
             doc["seconds"] = dict(seconds(), **({"pair": main.seconds[-1]} if len(main.seconds) > before else {}))
-    from nawtara_reader import bar_repeats, multi_rests
+        if doc["staves"].get("pairModel") in (None, "first: two instruments", "first: quarter tones"):
+            doubt_blank_bars(P, out / xml_name, joined, doc)
+        if not doc["staves"].get("pairAlone"):   # (homr main's own parts otherwise, which hold them)
+            P.pairs.mark_left_out(doc["bars"], P.PLAN[-1])   # staves found and not read: their systems' bars say so
+    from nawtara_reader import bar_repeats, multi_rests, systems
+    systems.mark(doc)
     key, layout_path = P.PAGE_IMAGE[0] if P.PAGE_IMAGE else None, out / layout_name if layout_name else None
     multi_rests.mark(doc, key, out / xml_name, layout_path)   # the rests of several bars found, into the reading
     bar_repeats.mark_bars(doc, key, layout_path)   # the bar repeat signs painted over, and their bars
@@ -171,13 +199,35 @@ def write_conf(P, out, xml_name, conf_name, a, models, seconds, image=None, layo
     tmp.replace(out / conf_name)
 
 
+def doubt_blank_bars(P, xml_path, joined, doc):
+    """The bars our model wrote a note in where the picture shows an empty staff, on a page whose pairs are its
+    reading (0.7.11): they are marked. An extra: when it fails the page stays as read."""
+    import xml.etree.ElementTree as ET
+    from nawtara_reader import blank_bars, main_pairs
+    try:
+        blanks = blank_bars.blank_bars(main_pairs._grey(P.PAGE_IMAGE[0]), P.PLAN[-1])
+        many = blank_bars.doubt(ET.parse(xml_path).getroot(), joined, blanks, doc["bars"]) if blanks else 0
+        if many:
+            doc["staves"]["blankUnsure"] = many
+    except Exception as e:
+        doc["staves"]["blankError"] = type(e).__name__
+
+
 def signatures(P, xml_path):
     """conf.json "signatures" (page.signature_rows); None when they could not be placed. Never fails
     the page: the MusicXML is the reading, this list only says where signatures were seen."""
     try:
-        return P.signature_rows(xml_path)
+        rows = P.signature_rows(xml_path)
     except Exception:
         return None
+    try:   # both figures of each, from the picture (signature_figures.py)
+        from nawtara_reader import layout, signature_figures
+        signature_figures.read(P.PAGE_IMAGE[0] if P.PAGE_IMAGE else None, layout.RAW, rows)
+    except Exception:
+        pass
+    for row in rows or []:
+        row.pop("place", None)
+    return rows
 
 
 def one_line(text, limit=300):
@@ -256,6 +306,12 @@ def main(argv=None):
     from nawtara_reader import page as P
     P.STAVES_MODE = a.staves
     h = P.setup(a.threads, a.verbose)
+    if a.pair_homr:
+        from nawtara_reader import systems
+        try:   # homr main's small model of the left margin (systems.settle): an extra
+            P.RELATIONS[:] = [m for m in [systems.load(a.pair_homr)] if m is not None]
+        except Exception as e:
+            print(f"nawtara-reader: staff relations not loaded: {type(e).__name__}", file=sys.stderr)
     dump = [] if a.dump_tensors else None
     pair = None
     if a.pair_models:

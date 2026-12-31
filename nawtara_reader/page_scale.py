@@ -23,8 +23,8 @@ from PIL import Image
 TARGET_SPACE = 20.0
 MIN_SPACE_AT_1920 = 12.0
 MAX_WIDTH = 6000
-SMALL_AT_1920 = 6.0   # a space under this at 1920 px wide (enlarged over 3 times) needs five lines seen (0.7.6)
-BLOCK = 12            # ...looked for in the mean of this many columns: grain goes, a line stays, also a blurred one
+SMALL_AT_1920 = 6.0   # a space under this at 1920 px wide (enlarged over 3 times) is dropped where no staff shows it (0.7.6)
+BLOCK = 12            # a staff is looked for in the mean of this many columns: grain goes, a line stays, also a blurred one
 BLOCKS = 5            # ...in at least so many blocks side by side (one in between may miss)
 STEP = 1.0            # ...each line darker than the spaces beside it by this many grey levels
 ALONE = 0.5           # ...and the pitch under this share as strong above and below them: a staff ends, the pixel
@@ -112,6 +112,13 @@ def _staff_at(g, space):
     return any(five_lines(g, space + off) >= BLOCKS for off in (0, 0.5, -0.5, 1, -1) if space + off >= 2.5)
 
 
+def _on_its_side(g):
+    """Whether staves are seen running down the picture: of any space, for the vote across them says nothing."""
+    lying = np.ascontiguousarray(g.T)
+    most = round(18 * lying.shape[1] / 1920) + 1              # large music on a page: 18 px at 1920 along its lines
+    return any(five_lines(lying, space) >= BLOCKS for space in range(3, most + 1))
+
+
 def _black(g):
     """One threshold for the whole picture (Otsu's): 0/1."""
     return cv2.threshold(g, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
@@ -120,17 +127,22 @@ def _black(g):
 def staff_space(img):
     """The staff space in px, or None when it cannot be told (homr's own resize then runs).
 
-    A vote that would enlarge the page more than about three times (under SMALL_AT_1920) is also what noise votes:
-    the grain of a photo of a phone screen, a page in uneven light. Such a page was read at 6000 px wide until the
-    time ran out (0.7.6). So that vote counts only where a staff of that space is seen in the grey picture
-    (five_lines: a small blurred page in a wide frame still shows one). Else the vote is taken again on the ink
-    against the paper around it, and needs its staff too."""
+    A vote that would enlarge the page is also what other things vote: the grain of a photo of a phone screen, a page
+    in uneven light (read at 6000 px wide until the time ran out, 0.7.6), and the beams and letters of a small
+    screenshot whose staff lines are too pale for one threshold (enlarged too much, a staff comes apart into two). So
+    such a vote counts only where a staff of that space is seen in the grey picture (five_lines: a small blurred page
+    in a wide frame still shows one). Else the vote is taken again on the ink against the paper around it, and needs
+    its staff too. With no staff at either, the first vote stands unless it is under SMALL_AT_1920: a small soft
+    picture shows no staff line by line, and not enlarged it loses whole staves. Not on a page on its side
+    (_on_its_side): enlarging it takes most of a minute, and nothing can be read of it as it lies."""
     raw = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     space = _vote(_black(_grey(raw)))
-    if space is None or space * 1920 / raw.shape[1] >= SMALL_AT_1920: return space
-    if _staff_at(raw, space): return space
-    space = _vote(_ink(raw))
-    return space if space is not None and _staff_at(raw, space) else None
+    if space is None: return None
+    at_1920 = space * 1920 / raw.shape[1]
+    if at_1920 >= MIN_SPACE_AT_1920 or _staff_at(raw, space): return space
+    again = _vote(_ink(raw))
+    if again is not None and _staff_at(raw, again): return again
+    return space if at_1920 >= SMALL_AT_1920 and not _on_its_side(raw) else None
 
 
 def add_margin(img):

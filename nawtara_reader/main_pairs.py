@@ -11,11 +11,19 @@ page.musicxml then holds; the first model's reading stays the yardstick and the 
   build()   compares the two readings system by system, and refuses (Mismatch) what cannot be checked
 
 Nothing short is delivered quietly:
-  - homr main fails, takes too long, reads no note, writes other parts or staves than the first model
-    found (two parts of one staff are taken as the pair, _as_pair, 0.7.6), or another number of systems: the page stays the first model's, every bar of its pairs
+  - homr main fails, takes too long or reads no note: the page stays the first model's, every bar of its pairs
     doubted (conf.json staves.pairModel "first: pair model failed", staves.pairFailure says why);
+  - it holds a song's piano and not its voice, on one line or on the page: our voice stands beside it where
+    the two count the same bars on every such line, every bar doubted the same way (_with_voices, 0.7.11);
+  - it read a page of pairs staff by staff, as one melody whose lines are the page's staves: the pairs are
+    put back from our systems (_from_lines, 0.7.11), every bar doubted the same way; so where two parts of
+    one staff each count a line in other numbers of bars: the shorter gets empty bars at its end (_level);
+  - it writes other parts or staves than the first model found (two parts of one staff are taken as the
+    pair, _as_pair, 0.7.6), or another number of systems: every bar doubted the same way, and the page is
+    homr main's by itself when it holds a piano and no less than the first model's (stand_alone, 0.7.11:
+    staves.pairAlone), else the first model's;
   - homr main read no lower staff in a system where the first model read one (homr's staff finder
-    lost it): the first model's reading of that staff is put into those bars when both read as many
+    lost it), or no upper one (0.7.11): the first model's reading of that staff is put into those bars when both read as many
     bars there, and the bars say so (`missing` names the staff, its row has readBy "first"); when the
     bar counts differ the bars say `missing` and the staff is a rest nobody prints (0.7.1);
   - the two readings hold different numbers of bars in a system: its bars say `barCounts`. This is
@@ -39,7 +47,8 @@ Nothing short is delivered quietly:
     too (_quiet_piano, 0.7.3; up to 0.7.2 it was delivered with no doubt).
 
 homr main's reading is also held to checks of its own before it is the page's (0.7.1); one that fails is
-a Mismatch, so the page stays the first model's with every bar doubted:
+a Mismatch, so the page stays the first model's with every bar doubted (the last one, from 0.7.11: homr
+main's reading stays, every bar doubted):
   - a staff holds notes before any clef is stated for it, unless the clef it states later for that staff
     is the one the first model read at the start (then the first bar states it);
   - a pair starts F over G: the staves were taken in pairs one staff off;
@@ -67,7 +76,7 @@ from collections import Counter
 from fractions import Fraction
 from pathlib import Path
 
-from . import pairs
+from . import blank_bars, pairs
 
 DRIVER = Path(__file__).resolve().parent / "homr_main_driver.py"
 TIMEOUT = float(os.environ.get("NAWTARA_READER_PAIR_TIMEOUT") or 45)
@@ -90,6 +99,10 @@ class MainFailed(Exception):
 
 class Mismatch(Exception):
     """homr main's reading cannot be laid over the first model's."""
+
+
+class CountsDiffer(Mismatch):
+    """The two read other parts, staves or systems on the page: homr main's reading may stand alone (stand_alone)."""
 
 
 def model_files(tree):
@@ -257,10 +270,11 @@ def _lengths(measure):
     return out
 
 
-def _silent(measure, staff, divisions):
+def _silent(measure, staff, divisions, length=0):
     """A staff with nothing in this bar gets the bar's length as rests nobody prints (pairs.join does
-    the same for a staff the first model did not find): the bar is not short on that staff."""
-    length = max(_lengths(measure).values(), default=0)
+    the same for a staff the first model did not find): the bar is not short on that staff.
+    length: the bar's, where no other staff of the part tells it."""
+    length = max(_lengths(measure).values(), default=length)
     if not length:
         return
     at = len(measure)
@@ -294,7 +308,81 @@ def _silent(measure, staff, divisions):
         measure.insert(at + k, e)
 
 
+BLANK_EVENTS = 2   # a staff the picture shows blank in a bar: homr main's notes there go when they are this few
+
+
+def _clear_staff(measure, staff):
+    """A bar without the notes of one staff, every other one where it stood (backups and forwards made anew)."""
+    at, kept, pos, start = 0, [], 0, 0
+    for el in list(measure):
+        d = int(el.findtext("duration") or 0)
+        if el.tag in ("backup", "forward"):
+            pos += d if el.tag == "forward" else -d
+            measure.remove(el)
+            continue
+        if el.tag != "note":
+            kept.append((None, 0, el))
+            continue
+        chord, grace = el.find("chord") is not None, el.find("grace") is not None
+        if not chord:
+            start = pos
+            pos += 0 if grace else d
+        if _staff(el) == staff:
+            measure.remove(el)
+        else:
+            kept.append((start, 0 if chord or grace else d, el))
+    for where, d, el in kept:
+        if where is None:
+            continue
+        if where != at and el.find("chord") is None:
+            move = ET.Element("backup" if where < at else "forward")
+            ET.SubElement(move, "duration").text = str(abs(where - at))
+            measure.insert(list(measure).index(el), move)
+            at = where
+        at += d
+
+
 BEFORE_CLEF = ("divisions", "key", "time", "staves", "part-symbol", "instruments", "clef")
+
+
+def _with_voices(root, rows, groups):
+    """homr main read a song's piano and no voice at all (its staff finder lost it, a crop cut it): a part
+    with no note is put in `root` for each voice of ours, on homr main's bars and lines, in its key and
+    time, for build() to fill with our reading. Returns the rows of all parts, or None where the parts
+    differ in any other way."""
+    parts = root.findall("part")
+    lost = [gi for gi, g in enumerate(groups) if len(g) == 1]
+    if not lost or not parts or not all(map(_two_staves, parts)) or len(parts) + len(lost) != len(groups) or \
+            not isinstance(rows, list) or len(rows) != len(parts):
+        return None
+    listed, first = root.find("part-list"), list(root).index(parts[0])
+    rows = list(rows)
+    for gi in lost:
+        part = ET.Element("part")
+        for m in parts[0].findall("measure"):
+            mine = ET.SubElement(part, "measure", dict(m.attrib))
+            for el in m:
+                if el.tag == "print":
+                    mine.append(copy.deepcopy(el))
+                elif el.tag == "attributes":
+                    attrs = ET.Element("attributes")
+                    attrs.extend(copy.deepcopy(x) for x in el if x.tag in ("divisions", "key", "time"))
+                    if len(attrs):
+                        mine.append(attrs)
+        root.insert(first + gi, part)
+        entry = ET.Element("score-part")
+        ET.SubElement(entry, "part-name").text = "Voice"
+        if listed is not None:
+            listed.insert(gi, entry)
+        rows.insert(gi, [None] * len(part))
+    for k, el in enumerate(root.findall("part"), 1):
+        el.set("id", f"P{k}")
+    for k, el in enumerate(listed.findall("score-part") if listed is not None else [], 1):
+        el.set("id", f"P{k}")
+        for x in el:
+            if x.get("id"):
+                x.set("id", f"P{k}-I1")
+    return rows
 
 
 def _state_clefs(part, staves, names, first_part=None, grafted=()):
@@ -523,19 +611,91 @@ def _signed(notes):
     return {(n["pitch"][0], n["lift"]) for n in notes or [] if n.get("lift") in pairs.SIGNS and n.get("pitch")}
 
 
+# A staff's line the two readings count differently (0.7.11). Up to 0.7.10 a sign our model alone read went on
+# every bar of the line: one half-sharp doubted them all. Its bar is found by its notes: the two lists of bars
+# are laid side by side, in order, on the pitches they share, a pair held only by ANCHOR_NOTES pitches or more
+# and ANCHOR_LIKE of the two bars' notes. A bar no pair holds may stand anywhere between the pairs beside it.
+ANCHOR_NOTES = 3
+ANCHOR_LIKE = 0.6
+
+
+def _bars_for(first_rows, main_rows):
+    """For each of our model's bars of a staff's line, the places in `main_rows` (homr main's bars of the same
+    line, another number of them) where it may stand: its pair's place, and every place of the line that is as
+    much like it (a figure played again), and the bars beside it no pair holds that share a pitch with it (one
+    bar of ours, two of theirs); without a pair, the places between the pairs before and after it, or those
+    pairs' own when nothing lies between them. Every place when the line holds no pair."""
+    def names(row):
+        return Counter(n["pitch"] for n in (row or {}).get("notes") or [] if n.get("pitch"))
+    a, b = [names(r) for r in first_rows], [names(r) for r in main_rows]
+
+    def like(x, y):
+        shared = sum((x & y).values())
+        return 2 * shared / (sum(x.values()) + sum(y.values())) if shared >= ANCHOR_NOTES else 0.0
+    likes = [[like(x, y) for y in b] for x in a]
+    # the pairs, in order on both sides, that are most alike together
+    best = [[0.0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for j in range(len(a) - 1, -1, -1):
+        for i in range(len(b) - 1, -1, -1):
+            pair = likes[j][i] + best[j + 1][i + 1] if likes[j][i] >= ANCHOR_LIKE else 0.0
+            best[j][i] = max(best[j + 1][i], best[j][i + 1], pair)
+    held, j, i = {}, 0, 0
+    while j < len(a) and i < len(b):
+        if likes[j][i] >= ANCHOR_LIKE and best[j][i] == likes[j][i] + best[j + 1][i + 1]:
+            held[j] = i
+            j, i = j + 1, i + 1
+        elif best[j][i] == best[j + 1][i]:
+            j += 1
+        else:
+            i += 1
+    out, taken = [], set(held.values())
+    for j in range(len(a)):
+        if not held:
+            out.append(set(range(len(b))))
+        elif j in held:
+            at = held[j]
+            places = {i for i in range(len(b)) if likes[j][i] >= likes[j][at]}
+            for step in (-1, 1):   # one bar of ours may be two of theirs
+                i = at + step
+                while 0 <= i < len(b) and i not in taken and a[j] & b[i]:
+                    places.add(i)
+                    i += step
+            out.append(places)
+        else:
+            before = max((held[k] for k in held if k < j), default=None)
+            after = min((held[k] for k in held if k > j), default=None)
+            between = set(range(0 if before is None else before + 1, len(b) if after is None else after))
+            out.append(between or {i for i in (before, after) if i is not None})
+    return out
+
+
+def _note_places(first_rows, main_rows):
+    """[(a note of our model's, the places in `main_rows` it may stand in)]: its bar's (_bars_for), and the bars
+    that hold the same note no further from one of those than the two counts differ, and one: a figure played again
+    may be paired with the wrong one of its times, and a bar one of the readings cut or joined with its neighbour."""
+    reach = abs(len(first_rows) - len(main_rows)) + 1
+    holds = [{n.get("pitch") for n in (r or {}).get("notes") or []} for r in main_rows]
+    return [(n, places | {i for i, held in enumerate(holds)
+                          if n.get("pitch") in held and any(abs(i - k) <= reach for k in places)})
+            for row, places in zip(first_rows, _bars_for(first_rows, main_rows)) for n in (row or {}).get("notes") or []]
+
+
 def _signs_differ(first_rows, main_rows):
     """Per bar, the signs the first model read on a staff and homr main did not (pairs.sign_check, on
-    conf rows): the two lists hold one row per bar of a system's staff; when they are not as long,
-    the whole staff is compared and every bar gets the difference."""
+    conf rows): the two lists hold one row per bar of a system's staff; when they are not as long, the
+    signs homr main read nowhere on the staff go on the bars where their notes may stand (_note_places)."""
     if len(first_rows) == len(main_rows):
         out = []
         for a, b in zip(first_rows, main_rows):
             missing = _signed((a or {}).get("notes")) - _signed((b or {}).get("notes"))
             out.append(sorted(f"{step}{lift}" for step, lift in missing))
         return out
-    union = lambda rows: set().union(*[_signed((r or {}).get("notes")) for r in rows]) if rows else set()
-    missing = sorted(f"{step}{lift}" for step, lift in union(first_rows) - union(main_rows))
-    return [list(missing) for _ in main_rows]
+    theirs = set().union(*[_signed((r or {}).get("notes")) for r in main_rows]) if main_rows else set()
+    out = [set() for _ in main_rows]
+    for note, places in _note_places(first_rows, main_rows):
+        for i in places:
+            out[i] |= _signed([note]) - theirs
+    return [sorted(f"{step}{lift}" for step, lift in signs) for signs in out]
 
 
 def own_rows(part_rows, roles, lines):
@@ -563,11 +723,12 @@ def own_rows(part_rows, roles, lines):
 # differently (the other staff's rows are None), and pairs.staff_rows gives no notes to any row of a
 # staff whose bar segments are not homr's measures. There, our model's own rows of that staff (before
 # the join) say which quarter tones it read in that system; they go on homr main's bars of the system,
-# bar for bar when our model's bars holding music are as many, else on every bar, as `signsDiffer`
-# (the server's `signs_differ` doubt). They are only said: M1 does not see them.
-def _unseen_quarter_tones(own, system, a, mm):
+# bar for bar when our model's bars holding music are as many, else where they may stand (_bars_for), as
+# `signsDiffer` (the server's `signs_differ` doubt). They are only said: M1 does not see them.
+def _unseen_quarter_tones(own, system, a, mm, b=()):
     """{homr main's bar: sorted signs} for one staff of one system: our model's quarter tones read there
-    (`own`: [(system, row)] of that staff) when none of its joined rows `a` holds a note."""
+    (`own`: [(system, row)] of that staff) when none of its joined rows `a` holds a note. `b`: homr main's
+    rows of the bars `mm`, to find a quarter tone's bar when the counts differ (_note_places)."""
     if any((x or {}).get("notes") for x in a):
         return {}
     mine = [row for k, row in own if k == system and (row or {}).get("events")]
@@ -577,8 +738,11 @@ def _unseen_quarter_tones(own, system, a, mm):
         return {}
     if len(mine) == len(mm):
         return {i: s for i, s in zip(mm, signs) if s}
-    every = sorted(set().union(*map(set, signs)))
-    return {i: every for i in mm}
+    out = {}
+    for n, places in _note_places(mine, b if len(b) == len(mm) else [None] * len(mm)):
+        for k in places if n.get("lift") in QT_ALTER and n.get("pitch") else ():
+            out.setdefault(mm[k], set()).add(f"{n['pitch'][0]}{n['lift']}")
+    return {i: sorted(s) for i, s in sorted(out.items())}
 
 
 UNSIGNED_FLOOR = 0.9
@@ -1003,14 +1167,92 @@ def _as_pair(root, rows):
     return [joined], differ
 
 
+def _from_lines(root, rows, systems):
+    """homr main read a page of pairs staff by staff, as one melody: one part of one staff whose lines are the
+    page's staves from top to bottom (a hymn: words between the two staves, no brace). Where it has as many
+    lines as our systems hold staves, the first line of every two is the upper staff and the second the lower:
+    `root` (changed in place) gets the two parts _as_pair takes. Returns the rows of both, or None."""
+    part, = root.findall("part")
+    measures = part.findall("measure")
+    line = pairs._lines_from_prints(measures)
+    if any(list(s["staves"]) != ["upper", "lower"] for s in systems) or (max(line) + 1 if line else 0) != 2 * len(systems) \
+            or not isinstance(rows, list) or len(rows) != 1 or len(rows[0]) != len(measures):
+        return None
+    text = lambda el: ET.tostring(el, encoding="unicode").strip() if el is not None else None
+    order = lambda el: BEFORE_CLEF.index(el.tag) if el.tag in BEFORE_CLEF else len(BEFORE_CLEF)
+    divisions = _divisions(part)
+    force, last = {}, [{}, {}]   # what is in force in homr main's one melody, and in each of the two parts
+    halves, told = [[], []], [[], []]
+    for i, m in enumerate(measures):
+        hand, opens = line[i] % 2, i == 0 or line[i] != line[i - 1]
+        attrs = m.find("attributes")
+        if opens:
+            if attrs is None or list(m).index(attrs) > next((k for k, el in enumerate(m) if el.tag == "note"), len(m)):
+                attrs = ET.Element("attributes")
+                m.insert(0, attrs)
+            for tag in ("key", "time", "clef"):   # what the lines between changed, or this part never stated
+                stated = attrs.find(tag)
+                if stated is None and tag in force and text(force[tag]) != text(last[hand].get(tag)):
+                    attrs.append(copy.deepcopy(force[tag]))
+                elif stated is not None and text(stated) == text(last[hand].get(tag)):
+                    force[tag] = stated   # back to this hand's own after the other's line: not a change
+                    attrs.remove(stated)
+            if not halves[hand] and attrs.find("divisions") is None:
+                ET.SubElement(attrs, "divisions").text = str(divisions)
+            attrs[:] = sorted(attrs, key=order)
+        for el in (el for a in m.findall("attributes") for el in a if el.tag in ("key", "time", "clef")):
+            force[el.tag] = last[hand][el.tag] = el
+        for el in m.findall("print"):
+            m.remove(el)
+        if opens and halves[hand]:
+            m.insert(0, ET.Element("print", {"new-system": "yes"}))
+        if attrs is not None and not len(attrs):
+            m.remove(attrs)
+        halves[hand].append(m)
+        told[hand].append(rows[0][i])
+    lower = ET.Element("part", {"id": "P2"})
+    for one, bars in zip((part, lower), halves):
+        one[:] = bars
+        for n, m in enumerate(bars, 1):
+            m.set("number", str(n))
+    root.insert(list(root).index(part) + 1, lower)
+    return told
+
+
+def _level(root, rows):
+    """The two one-staff parts of homr main's reading (`root`, changed in place) with as many bars on every
+    line: where they count a line differently, the shorter gets empty bars at that line's end. Returns
+    (rows, how many bars were put in), or (rows, 0) and nothing changed where they hold other lines."""
+    parts = root.findall("part")
+    measures = [p.findall("measure") for p in parts]
+    lines = [pairs._lines_from_prints(m) for m in measures]
+    if not all(lines) or max(lines[0]) != max(lines[1]) or not isinstance(rows, list) or \
+            [len(r) for r in rows] != [len(m) for m in measures]:
+        return rows, 0
+    out, told, put = [[], []], [[], []], 0
+    for k in range(max(lines[0]) + 1):
+        mine = [[i for i, l in enumerate(line) if l == k] for line in lines]
+        most = max(map(len, mine))
+        for h in (0, 1):
+            out[h] += [measures[h][i] for i in mine[h]] + [ET.Element("measure") for _ in range(most - len(mine[h]))]
+            told[h] += [rows[h][i] for i in mine[h]] + [None] * (most - len(mine[h]))
+            put += most - len(mine[h])
+    for part, bars in zip(parts, out):
+        part[:] = bars
+        for n, m in enumerate(bars, 1):
+            m.set("number", str(n))
+    return told, put
+
+
 def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, layout=None, quarter_tone_keys=None,
-          own=None):
+          own=None, blanks=None):
     """homr main's reading checked against the first model's and made the page's.
 
     first_xml: the first model's page.musicxml (joined); joined: pairs.join's record of it;
     first_bars: its conf.json bars; main_xml, taps: homr main's file and what the driver heard;
     metre_fit, adds_up: page.py's; layout: the first model's layout.json (dict) or None;
     own: our model's own rows of each staff (own_rows), for the quarter tones the comparison missed.
+    blanks: the bars of each system one staff is blank in, from the picture (blank_bars.blank_bars).
     Returns dict(tree, bars, staves, layout, signsDiffer, mended) or raises Mismatch."""
     first_parts = ET.parse(first_xml).getroot().findall("part")
     tree = ET.parse(main_xml)   # the parser drops homr's position comments
@@ -1018,12 +1260,23 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     parts = root.findall("part")
     groups = joined["groups"]
     rows = taps.get("parts") if isinstance(taps, dict) else None
-    two_parts, keys_differ = False, set()
+    two_parts, keys_differ, unsure = False, set(), None
+    if [len(g) for g in groups] == [2] and len(parts) == 1 and not _two_staves(parts[0]):
+        split = _from_lines(root, rows, joined["systems"])
+        if split is not None:
+            rows, parts, unsure = split, root.findall("part"), "parts differ: [2] against [1]"
     if [len(g) for g in groups] == [2] and len(parts) == 2 and not any(map(_two_staves, parts)):
+        rows, put = _level(root, rows)
+        if put:
+            unsure = unsure or "its parts hold different numbers of bars"
         rows, keys_differ = _as_pair(root, rows)
         parts, two_parts = root.findall("part"), True
     if [len(g) for g in groups] != [2 if _two_staves(p) else 1 for p in parts]:
-        raise Mismatch(f"parts differ: {[len(g) for g in groups]} against {[2 if _two_staves(p) else 1 for p in parts]}")
+        unsure = f"parts differ: {[len(g) for g in groups]} against {[2 if _two_staves(p) else 1 for p in parts]}"
+        rows = _with_voices(root, rows, groups)
+        if rows is None:
+            raise CountsDiffer(unsure)
+        parts = root.findall("part")
     if root.find(".//pitch") is None:
         raise Mismatch("no note read")
     measures = [p.findall("measure") for p in parts]
@@ -1038,7 +1291,7 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
     line = lines[0]
     systems = joined["systems"]
     if (max(line) + 1 if line else 0) != len(systems):
-        raise Mismatch(f"systems differ: {len(systems)} against {max(line) + 1 if line else 0}")
+        raise CountsDiffer(f"systems differ: {len(systems)} against {max(line) + 1 if line else 0}")
 
     staff_of = joined["staffOf"]
     where = {r: (gi, w) for gi, g in enumerate(groups) for w, r in enumerate(g, 1)}   # role -> part, staff in it
@@ -1097,13 +1350,59 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                     silent += [(gi, i, w) for i in mm]   # not mended: nothing to play, and the bars are not short
                 for i in mm:
                     bar_info[i].setdefault("missing", []).append(r)
+            elif first_has and len(groups[gi]) == 1 and same and system["bars"].get(r) == len(mm):
+                # a song's voice homr main lost, on this line or on every one: ours, which reads single staves
+                # well. The server says nothing of a voice that is `missing`, so the whole page is doubted
+                mended.setdefault(gi, []).extend((i, j, w, r) for i, j in zip(mm, vm))
+                present.append(r)
+                unsure = unsure or f"a system's {r} staff not read"
             elif first_has:
-                raise Mismatch(f"a system's {r} staff not read")
+                # homr main read a piano's left hand and not its right: as for a lower staff, the first model's
+                # reading of it where the two count the same bars, else silence, and every bar of the line says
+                # so (0.7.11)
+                if not (len(groups[gi]) == 2 and any(_notes(measures[gi][i], 3 - w) for i in mm)):
+                    raise Mismatch(f"a system's {r} staff not read")
+                if same and system["paired"]:
+                    mended.setdefault(gi, []).extend((i, j, w, r) for i, j in zip(mm, vm))
+                    present.append(r)
+                else:
+                    silent += [(gi, i, w) for i in mm]
+                for i in mm:
+                    bar_info[i].setdefault("missing", []).append(r)
             elif r in (system.get("missing") or []) and len(groups[gi]) > 1:
                 # neither reading holds this staff of the system: its bars say so, as in 0.6.0
                 for i in mm:
                     bar_info[i].setdefault("missing", []).append(r)
                     silent.append((gi, i, w))
+            elif len(groups[gi]) == 1 and unsure:   # a part put in by _with_voices, with no voice on this line
+                silent += [(gi, i, w) for i in mm]
+        if two_parts and unsure:   # a bar one of the two parts does not have (_level): silent on that staff
+            held = {(i, where[r][1]) for gi, items in mended.items() for i, _j, _w, r in items} | {(i, w) for _gi, i, w in silent}
+            silent += [(0, i, w) for i in mm for w in (1, 2)
+                       if (i, w) not in held and not _notes(measures[0][i], w) and _notes(measures[0][i], 3 - w)]
+        seen = (blanks or {}).get(k) or {}
+        for r in present if seen.get("bars") == len(mm) else ():
+            gi, w = where[r]
+            empty, inside = seen.get(r) or [], (seen.get("unsure") or {}).get(r) or []
+            for n in sorted({*empty, *inside}):
+                i = mm[n]
+                if (gi, i, w) in silent or any(i == x[0] and r == x[3] for x in mended.get(gi, [])):
+                    continue
+                heads = [x for x in _notes(measures[gi][i], w) if x.find("chord") is None and x.find("grace") is None]
+                if not any(x.find("pitch") is not None for x in heads):
+                    continue
+                # our model read this bar and no note in it on this staff either
+                none = same and gi < len(first_measures) and vm[n] < len(first_measures[gi]) and not any(
+                    x.find("pitch") is not None for x in _notes(first_measures[gi][vm[n]], w))
+                ledgers = ((seen.get("ledger") or {}).get(r) or {}).get(n, ()) if none else None
+                if n not in empty and blank_bars.beside(measures[gi], i, w, ledgers):
+                    continue   # ink beside the staff that may be the note: both read it, or a ledger line is there
+                bar_info[i].setdefault("blankUnsure", []).append(staff_of[r])
+                if none and n in empty and len(heads) <= BLANK_EVENTS and any(_notes(measures[gi][i], v) for v in (1, 2) if v != w):
+                    bar_info[i].setdefault("blank", []).append(r)   # a note nobody printed: a rest, doubted all the same
+                    _clear_staff(measures[gi][i], w)
+                    silent.append((gi, i, w))
+                    rows[gi][i] = {s: row for s, row in (rows[gi][i] or {}).items() if s != str(w)}
         if not same and system["paired"]:
             for i in mm:
                 bar_info[i]["barCounts"] = dict(pair=len(mm), first=len(vm))
@@ -1137,7 +1436,7 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
                  for j in vm if j < len(first_bars)]
             b = [(rows[gi][i] or {}).get(str(w)) for i in mm]
             try:   # an extra: an error here leaves the bars as _signs_differ marks them
-                for i, signs in _unseen_quarter_tones((own or {}).get(r) or [], k, a, mm).items():
+                for i, signs in _unseen_quarter_tones((own or {}).get(r) or [], k, a, mm, b).items():
                     unseen[(i, r)] = signs
             except Exception:
                 unseen_failed += 1
@@ -1161,8 +1460,12 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
         for i, j, w, r in items:
             if _graft(measures[gi][i], first_measures[gi][j], w, ff):
                 grafted[(i, r)] = j
+            elif len(groups[gi]) == 1:
+                silent.append((gi, i, w))
     for gi, i, w in silent:
-        _silent(measures[gi][i], w, _divisions(parts[gi]))
+        long = max((Fraction(max(_lengths(m[i]).values(), default=0), _divisions(p)) for m, p in zip(measures, parts)), default=0)
+        long *= _divisions(parts[gi])
+        _silent(measures[gi][i], w, _divisions(parts[gi]), int(long) if long == int(long) else 0)
     # our model's quarter tones into homr main's notes (M1); the bars keep `signsDiffer`
     added, m1_failed = {}, 0
     key_signs = set().union(*map(set, (quarter_tone_keys or {}).values()))
@@ -1212,7 +1515,7 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
         common = _common_length(parts[0])
         again = _off_metre(parts, sizes, [common] * total, line) if common is not None else None
         if again is None or again[0] >= OFF_SHARE * again[1]:
-            raise Mismatch(f"{off} of {checked} bars do not fill the time it states")
+            unsure = unsure or f"{off} of {checked} bars do not fill the time it states"
     bars = []
     for i in range(total):
         staves = []
@@ -1279,11 +1582,72 @@ def build(first_xml, joined, first_bars, main_xml, taps, metre_fit, adds_up, lay
             new_layout = dict(layout, bars=new_bars, staves=new_staves, aligned=True)
     return dict(tree=tree, bars=bars, keys=keys, systems=out_systems, layout=new_layout, signsDiffer=differ_total,
                 headerDiffers=sum(1 for b in bars for r in b["staves"] if r and r.get("headerDiffers")),
-                headerFailed=header_failed,
+                headerFailed=header_failed, unsure=unsure, staffOf=staff_of, groups=groups,
                 mended=len(grafted), twoParts=two_parts, missing=sum(1 for b in bars if b.get("missing")),
-                barCounts=sum(1 for b in bars if b.get("barCounts")),
+                barCounts=sum(1 for b in bars if b.get("barCounts")), blank=sum(1 for b in bars if b.get("blank")),
                 quarterTonesAdded=sum(len(v) for v in added.values()), quarterTonesFailed=m1_failed,
                 quarterTonesUnseen=unseen_rows, quarterTonesUnseenFailed=unseen_failed)
+
+
+# ---- homr main's reading where the two cannot be compared (0.7.11) ------------------------------------
+#
+# Up to 0.7.10 the page was then our model's, every bar doubted. Our model reads a piano's staves badly:
+# on seven strips of the piano sets refused so, it had 6 staff bars right and homr main's answer 23,
+# never fewer on any. So homr main's reading is the page's, every bar doubted as before, when
+#   - its bars do not fill the time it states (build, `unsure`), or
+#   - it read other parts or systems than ours (CountsDiffer), and as many systems as our staff finder
+#     found or more, each of as many staves or more: nothing our model read is lost.
+def own_record(main_xml):
+    """homr main's reading as pairs.join's record of a page, for build() to lay over itself: its parts, its
+    systems, and which staves hold a note in each. A second piano's roles carry "#<part>"."""
+    parts = ET.parse(main_xml).getroot().findall("part")
+    groups, staff_of = [], {}
+    for p in parts:
+        group = []
+        for role in (("upper", "lower") if _two_staves(p) else ("voice",)):
+            name = role if role not in staff_of else f"{role}#{len(groups) + 1}"
+            staff_of[name] = len(staff_of) + 1
+            group.append(name)
+        groups.append(group)
+    measures = [p.findall("measure") for p in parts]
+    line = pairs._lines_from_prints(measures[0]) if measures else []
+    systems = []
+    for k in range(max(line) + 1 if line else 0):
+        mine = [i for i, l in enumerate(line) if l == k]
+        held = [r for g, ms in zip(groups, measures) for w, r in enumerate(g, 1)
+                if any(_notes(ms[i], w) for i in mine if i < len(ms))]
+        lost = [r for g in groups if len(g) == 2 and len(set(g) & set(held)) == 1 for r in g if r not in held]
+        systems.append(dict(kind="pair" if len(staff_of) == 2 else "song", staves=held,
+                            bars={r: len(mine) for r in held}, paired=True, missing=lost))
+    roles = [r for g in groups for r in g]
+    return dict(roles=roles, planRoles=roles, groups=groups, staffOf=staff_of,
+                entries=[dict(system=k) for k in line], systems=systems, aligned=True)
+
+
+def stand_alone(main_xml, taps, systems, metre_fit, adds_up):
+    """homr main's reading by itself (build's result), or None when it holds no piano or less than ours.
+    systems: pairs.join's systems of our reading."""
+    own = own_record(main_xml)
+    if not any(len(g) == 2 for g in own["groups"]) or len(own["systems"]) < len(systems) or \
+            min((len(s["staves"]) for s in own["systems"]), default=0) < max((len(s["staves"]) for s in systems), default=0):
+        return None
+    try:
+        got = build(main_xml, own, [], main_xml, taps, metre_fit, adds_up)
+    except Mismatch:   # nor is it whole by itself
+        return None
+    plain = lambda roles: [r.partition("#")[0] for r in roles]
+    for bar in got["bars"]:
+        if bar.get("missing"):
+            bar["missing"] = plain(bar["missing"])
+        for row in bar["staves"]:
+            if row:
+                row.pop("header", None)   # nothing was compared
+                row["role"] = plain([row["role"]])[0]
+    for system in got["systems"]:
+        system.pop("first", None)
+        system["staves"] = plain(system["staves"])
+        system["bars"] = {r.partition("#")[0]: n for r, n in system["bars"].items()}
+    return got
 
 
 def mark_key_doubts(bars, marks, systems):
@@ -1308,6 +1672,13 @@ def mark_key_doubts(bars, marks, systems):
                 row["signsDiffer"] = sorted(set(row.get("signsDiffer") or []) | set(signs))
                 added += 1
     return added
+
+
+def _grey(image):
+    if image.ndim == 2:
+        return image
+    import cv2
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
 def _quiet_piano(plan, joined):
@@ -1390,12 +1761,25 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
                                plan.get("lines"))
             except Exception:
                 own = None
-            got = build(out / xml_name, joined, doc["bars"], main_xml, taps,
-                        metre_fit or P.metre_fit, adds_up or P.adds_up, layout, plan.get("quarterToneKeys"), own)
+            try:   # an extra (0.7.11): the bars one staff is printed blank in
+                blanks = blank_bars.blank_bars(_grey(P.PAGE_IMAGE[0]), plan)
+            except Exception:
+                blanks = None
+            alone = None
+            try:
+                got = build(out / xml_name, joined, doc["bars"], main_xml, taps,
+                            metre_fit or P.metre_fit, adds_up or P.adds_up, layout, plan.get("quarterToneKeys"), own, blanks)
+            except CountsDiffer as e:
+                got = stand_alone(main_xml, taps, joined["systems"], metre_fit or P.metre_fit, adds_up or P.adds_up)
+                if got is None:
+                    raise
+                alone = got["unsure"] = str(e)
         except (MainFailed, Mismatch) as e:
             return _failed(doc, joined, out / xml_name, " ".join(str(e).split())[:200], plan)
         except Exception as e:   # never lose a page the first model read
             return _failed(doc, joined, out / xml_name, f"{type(e).__name__}", plan)
+        times = _times(taps)
+        invented = bool(times and times["invented"]) and _drop_first_time(got["tree"])
         tmp = out / (xml_name + ".tmp")
         got["tree"].write(tmp, encoding="UTF-8", xml_declaration=True)
         tmp.replace(out / xml_name)
@@ -1413,12 +1797,17 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     doc["aligned"] = True
     doc["segments"] = len(got["bars"])
     try:
-        doc["signatures"] = signatures(out / xml_name)
+        doc["signatures"] = signatures(out / xml_name, times)
     except Exception:
         doc["signatures"] = None
     st["keys"] = got["keys"]
     st["byStaff"] = {str(s): list(got["keys"]) for s in sorted(joined["staffOf"].values())}
-    if quiet_piano:   # homr main's part: the piano's two staves, the lower as homr main read it
+    if alone:   # homr main's own parts: ours are others
+        st["byStaff"] = {str(s): list(got["keys"]) for s in sorted(got["staffOf"].values())}
+        st["parts"] = [dict(part=f"P{i}", staves=[got["staffOf"][r] for r in g], roles=[r.partition("#")[0] for r in g])
+                       for i, g in enumerate(got["groups"], 1)]
+        st["pairAlone"] = True
+    elif quiet_piano:   # homr main's part: the piano's two staves, the lower as homr main read it
         st["parts"] = [dict(part="P1", staves=[1, 2], roles=["upper", "lower"])]
         st["quietPiano"] = True
     st["firstSystems"] = st.get("systems")
@@ -1426,12 +1815,18 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     st["unpaired"] = 0
     st["pairModel"] = "pair"
     st["pairReader"] = "homr main"
+    if got["unsure"]:   # homr main's reading, but no bar of it is trusted: the doubt a refused page had
+        st["pairModel"], st["pairFailure"] = FAILED, got["unsure"]
     if got["twoParts"]:   # homr main wrote the pair as two parts of one staff (_as_pair)
         st["pairFromTwoParts"] = True
+    if invented:   # the page begins with no time signature: homr main's guess from the bars is not stated
+        st["timeNotRead"] = True
     st["signsDiffer"] = got["signsDiffer"]
     st["mended"] = got["mended"]
     st["missing"] = got["missing"]
     st["barCounts"] = got["barCounts"]
+    if got["blank"]:
+        st["blank"] = got["blank"]
     st["quarterTonesAdded"] = got["quarterTonesAdded"]
     if got["quarterTonesFailed"]:
         st["quarterTonesFailed"] = got["quarterTonesFailed"]
@@ -1446,17 +1841,58 @@ def route(P, reader, image, out, xml_name, layout_name, doc, metre_fit=None, add
     return doc
 
 
-def signatures(xml_path):
+def _times(taps):
+    """What the driver heard of the first part's time signatures (homr_main_driver.time_rows), or None."""
+    rows = taps.get("times") if isinstance(taps, dict) else None
+    row = rows[0] if isinstance(rows, list) and rows else None
+    return row if isinstance(row, dict) and isinstance(row.get("read"), list) else None
+
+
+def _drop_first_time(tree):
+    """Remove the <time> of every part's first measure: homr main's writer made it up from the bars' lengths,
+    the page prints none there (a page that continues a piece, or a signature that was not read)."""
+    dropped = False
+    for part in tree.getroot().findall("part"):
+        first = part.find("measure")
+        for attributes in first.findall("attributes") if first is not None else ():
+            for time in attributes.findall("time"):
+                attributes.remove(time)
+                dropped = True
+            if len(attributes) == 0:
+                first.remove(attributes)
+    return dropped
+
+
+SURE_FIGURES = 0.9   # signature_figures.SURE: both figures read by the number model
+
+
+def signatures(xml_path, times=None):
     """conf.json "signatures" of a page homr main read: every time signature its file states on part
-    1, with the bar it opens and the line it is on. homr main states what it wrote, so there is no
-    probability and every one is in the file."""
+    1, with the bar it opens and the line it is on. `times` (`_times`) gives each the decoder's probability
+    and "figures" (signature_figures.py) as homr main's number model read them, once, at the place the decoder
+    gives: null where it read none and the writer filled in the upper figure. One reading is never `sure` by
+    itself: `reads` counts the signatures of the page (the other hand's, a later line's) that read the same two
+    figures surely, and two are needed. Without `times` neither is known."""
     measures = ET.parse(xml_path).getroot().find("part").findall("measure")
     line = pairs._lines_from_prints(measures)
+    heard = {r["bar"]: r for r in (times or {}).get("read", ())}
+    surely = [(r["upper"], r["lower"]) for r in (times or {}).get("read", ())
+              if r["upper"] and r["p"] is not None and r["p"] >= SURE_FIGURES and r["seen"] == r["lower"]]
     out = []
     for i, m in enumerate(measures):
         t = m.find("attributes/time")
         if t is None:
             continue
-        out.append(dict(bar=i, staff=line[i] + 1, lowerFigure=t.findtext("beat-type"), prob=None,
-                        startsStaff=line.index(line[i]) == i, atBarStart=True, inFile=True))
+        row = dict(bar=i, staff=line[i] + 1, lowerFigure=t.findtext("beat-type"), prob=None,
+                   startsStaff=line.index(line[i]) == i, atBarStart=True, inFile=True)
+        read = heard.get(i)
+        if times is not None:
+            row["figures"] = None
+        if read is not None:
+            row["prob"] = read["prob"] if read["seen"] == read["lower"] else None
+            if read["upper"] and read["p"] is not None and (t.findtext("beats"), t.findtext("beat-type")) == (read["upper"], read["lower"]):
+                same = surely.count((read["upper"], read["lower"]))
+                row["figures"] = dict(beats=int(read["upper"]), beatType=int(read["lower"]), p=read["p"], reads=max(1, same),
+                                      sure=same >= 2 and read["p"] >= SURE_FIGURES and read["seen"] == read["lower"])
+        out.append(row)
     return out

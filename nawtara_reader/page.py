@@ -31,7 +31,7 @@ from concurrent.futures import Future
 from fractions import Fraction
 from pathlib import Path
 
-from . import layout, line_clefs, pairs
+from . import layout, line_clefs, pairs, systems
 
 HERE = Path(__file__).resolve().parent
 HOMR_SRC = Path(os.environ.get("NAWTARA_READER_HOMR") or HERE.parent / "vendor")
@@ -52,6 +52,8 @@ JOINED = []       # [what pairs.join did] once page.musicxml was rewritten with 
 CLEFS = []        # [line_clefs.Page] while a page of one-staff lines is read
 PAGE_IMAGE = []   # [the page homr reads, as an image] (pairs.page_edges)
 STAFF_MAP = []    # [homr's staff map of the page being read] (pairs.complete)
+PREDICTIONS = []  # [homr's segmentation of the page being read] (systems.settle)
+RELATIONS = []    # [homr main's small model of the left margin] for the run, or nothing (systems.load, cli.py)
 # the first model reads the lower staves too before the pair model is trusted with a page (a
 # quarter-tone sign in a left hand alone); NAWTARA_READER_PROBE_LOWERS=0 reads the upper staves only
 PROBE_LOWERS = os.environ.get("NAWTARA_READER_PROBE_LOWERS", "1") != "0"
@@ -222,7 +224,7 @@ def setup(threads, verbose=False):
         measures = _build_measures(args, voice, is_first_part, has_two_staves)
         if left_out and max(len(m.get_children_of_type(mxl.XMLNote)) for m in measures) > RUNAWAY_NOTES:
             raise ValueError(f"two endings on one bar line and a bar of over {RUNAWAY_NOTES} notes")
-        if is_first_part or PLAN:
+        if voice or is_first_part:
             segs, cur = [], []
             for s in voice:
                 r = s.rhythm
@@ -261,10 +263,9 @@ def setup(threads, verbose=False):
                 rows.pop()
             if is_first_part:
                 MEASURES.append(dict(measures=len(measures), segments=len(rows), rows=rows))
-            if PLAN:
-                # pairs.join: the line (staff of the voice) each bar starts on
-                PART_ROWS.append(dict(measures=len(measures), segments=len(rows), rows=rows,
-                                      lines=pairs.lines_of(segs[:len(rows)])))
+            # pairs.join, part_lines.level: the line (staff of the voice) each bar starts on
+            PART_ROWS.append(dict(measures=len(measures), segments=len(rows), rows=rows,
+                                  lines=pairs.lines_of(segs[:len(rows)])))
         return measures
     G.build_measures = build_measures
 
@@ -282,6 +283,16 @@ def setup(threads, verbose=False):
                 SIGNATURES.append(None)
         return out
     SP.remove_duplicated_symbols = remove_duplicated_symbols
+
+    _same_number = SP._ensure_same_number_of_staffs
+    def _ensure_same_number_of_staffs(staffs, image):
+        # systems of unequal size: homr leaves a line out, or reads all staves as one melody. The page says so (0.7.11)
+        kept = _same_number(staffs, image)
+        said = systems.lost(staffs, kept)
+        if said and STAFFS and said not in STAFFS[-1].setdefault("groupedTwoWays", []):
+            STAFFS[-1]["groupedTwoWays"].append(said)
+        return kept
+    SP._ensure_same_number_of_staffs = _ensure_same_number_of_staffs
 
     # ---- one staff at a time where homr joins a pair ------------------------------------------
     _merge = HM.Staff.merge
@@ -331,6 +342,9 @@ def setup(threads, verbose=False):
                 grouped += 1
                 continue
             for s in staves:
+                if len(m.staffs) > 1:   # the staves of the group that are not read: its bars say so (pairs.mark_left_out)
+                    (s._pair[0] if getattr(s, "_pair", None) else s)._left_out = sum(
+                        2 if getattr(x, "_pair", None) else 1 for x in m.staffs if x is not s)
                 if getattr(s, "_pair", None):
                     up, lo = s._pair
                     pairs_gap.append(lo.min_y - up.max_y)
@@ -562,6 +576,7 @@ def setup(threads, verbose=False):
     def load_and_preprocess_predictions(*a, **k):
         out = _predictions(*a, **k)
         PAGE_IMAGE[:] = [out[0].preprocessed]   # the page as homr reads it, for pairs.page_edges
+        PREDICTIONS[:] = [out[0]]               # and what its segmentation saw, for systems.settle
         return out
     M.load_and_preprocess_predictions = load_and_preprocess_predictions
 
@@ -575,6 +590,8 @@ def setup(threads, verbose=False):
     def find(debug, staffs, brace_dot):
         # an edge of the page is no brace (pairs.page_edges, 0.7.6)
         edges, cuts, grey = set(), 0, None
+        lines = systems.ledgers(staffs) if STAVES_MODE == "pairs" else []   # ledger lines are no staff (0.7.11)
+        staffs = [s for s in staffs if not any(s is x for x in lines)]
         if PAGE_IMAGE and staffs:
             grey = PAGE_IMAGE[0]
             grey = grey if grey.ndim == 2 else cv2.cvtColor(grey, cv2.COLOR_BGR2GRAY)
@@ -582,7 +599,19 @@ def setup(threads, verbose=False):
         multi = _find(debug, staffs, [b for i, b in enumerate(brace_dot) if i not in edges])
         if grey is not None and STAVES_MODE == "pairs":   # a stroke from system to system is no bracket (0.7.7)
             multi, cuts = pairs.untie(multi, grey, lambda staves: HM.MultiStaff(staves, []))
+        marks = {}
+        if STAVES_MODE == "pairs":   # homr main's small model, the picture and the other systems asked (0.7.11)
+            multi, marks = systems.regroup(multi, grey, RELATIONS[0] if RELATIONS else None,
+                                           PREDICTIONS[0] if PREDICTIONS else None, STAFF_MAP[0] if STAFF_MAP else None, HM,
+                                           lambda groups: _same_number(groups, grey))
+        planned = len(PLAN)
         out = split_systems(multi)
+        STAFFS[-1].update(marks)
+        if lines:
+            STAFFS[-1]["ledgerLines"] = len(lines)
+            STAFFS[-1].setdefault("groupedTwoWays", []).append("ledger lines")
+        if marks.get("systemsCut") and len(PLAN) == planned:   # no bar of the page can say it (pairs.mark_left_out)
+            STAFFS[-1].setdefault("groupedTwoWays", []).append("line cut")
         if edges:
             STAFFS[-1]["pageEdges"] = len(edges)
         if cuts:
@@ -642,7 +671,7 @@ def signatures_read(V, symbols, out, cleanup_tuplets=True):
                 rows.append(dict(bar=bar, line=line, lowerFigure=s.rhythm.split("/", 1)[1],
                                  prob=None if conf is None else round(float(conf), 4),
                                  startsLine=not note_in_line, atBarStart=not note_in_bar,
-                                 kept=not getattr(s, "_dropped", False)))
+                                 kept=not getattr(s, "_dropped", False), place=getattr(s, "_lay", None)))
         r = chord[0].rhythm
         if r.startswith(("note", "rest")):
             note_in_bar = note_in_line = True
@@ -711,13 +740,14 @@ def signature_rows(xml_path):
     for r in rows:
         in_file = r["kept"] and r["bar"] < len(stated) and stated[r["bar"]]
         out.append(dict(bar=r["bar"], staff=r["line"], lowerFigure=r["lowerFigure"], prob=r["prob"],
-                        startsStaff=r["startsLine"], atBarStart=r["atBarStart"], inFile=bool(in_file)))
+                        startsStaff=r["startsLine"], atBarStart=r["atBarStart"], inFile=bool(in_file),
+                        place=r.get("place")))
     return out
 
 
 def reset():
     """Forget the last page (the lists above): call before each page of a run of several."""
-    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP, PAGE_IMAGE, CLEFS):
+    for kept in (STAFF_KEYS, STAFFS, MEASURES, STAFF_SECONDS, SIGNATURES, PLAN, PART_ROWS, JOINED, STAFF_MAP, PAGE_IMAGE, PREDICTIONS, CLEFS):
         kept.clear()
 
 

@@ -280,8 +280,28 @@ def plan(systems, pair_page=True):
             fed.append(staff)
         if any(getattr(staff, "_untied", False) for _, staff in staves):
             row["untied"] = True   # cut from a neighbour homr had tied it to (untie)
+        left = sum(getattr(staff, "_left_out", 0) for _, staff in staves)
+        if left:
+            row["leftOut"] = left   # staves of its group that no model reads (page.split_systems)
         out.append(row)
     return dict(roles=list(roles), systems=out, fed=fed, keys=[], pairPage=pair_page)
+
+
+def mark_left_out(bars, plan):
+    """`partsLeftOut` on every bar (conf.json bars) of a system with staves that were found and not read (the
+    top staff or pair of a group is read, page.split_systems): how many. The systems are counted by the bars'
+    `startsStaff`; when that count is not the page's, every bar is marked. Returns how many bars."""
+    left = {k: s["leftOut"] for k, s in enumerate(plan["systems"]) if s.get("leftOut")}
+    if not left:
+        return 0
+    starts, number, marked = sum(1 for k, bar in enumerate(bars) if k == 0 or bar.get("startsStaff")), -1, 0
+    for k, bar in enumerate(bars):
+        number += k == 0 or bool(bar.get("startsStaff"))
+        many = left.get(number) if starts == len(plan["systems"]) else max(left.values())
+        if many:
+            bar["partsLeftOut"] = many
+            marked += 1
+    return marked
 
 
 def voices(plan, tokens, symbol):
@@ -1099,10 +1119,10 @@ LINES_FOUND = 0.7  # share of grid points where four or five lines are found
 LINE_SHARE = 0.5   # a line is found at a point when this share of its few columns is staff map
 
 
-def complete(single, offsets, staff_map, found, HM):
+def complete(single, offsets, staff_map, found, HM, signs=(1, -1)):
     """(+1 or -1, a homr Staff) for the missing lower (+1) or upper (-1) staff of `single`'s pair, or
     None. `offsets`: the distances (lower.min_y - upper.min_y) of the page's pairs; `found`: every staff
-    homr found."""
+    homr found; `signs`: where to look, below (+1) and above (-1)."""
     import numpy as np
     if staff_map is None or not offsets:
         return None
@@ -1111,7 +1131,7 @@ def complete(single, offsets, staff_map, found, HM):
     h, w = staff_map.shape[:2]
     mask = staff_map > 0
     reach = int(FIT * u)
-    for sign in (1, -1):   # the lower staff missed, else the upper
+    for sign in signs:   # the lower staff missed, else the upper
         points, good = [], 0
         for p in single.grid:
             x = int(round(p.x))

@@ -117,6 +117,10 @@ Written into `OUT_DIR`:
   the same lower figure as the last (3/4 after 4/4) has `inFile` false: it is
   not in `page.musicxml`, but it was seen there. `signatures` is null when
   the signatures could not be placed on bars.
+  `figures` (from 0.7.11, on each of them): both figures, read on the page
+  image with homr main's number model: `beats`, `beatType` (a C is 4/4, a cut
+  C 2/2), `p`, `reads` (the cuts of the staff that read them) and `sure`; null
+  when they were not read. `page.musicxml` does not change.
   `notes` (from 0.5.0, on each row of `bars`): the bar's notes in reading
   order, chord notes included: `pitch` (as `A4`), `lift` (the alteration the
   model chose: `_` none, `N` natural, `b`, `#`, `bb`, `##`, `qb` half-flat,
@@ -321,12 +325,19 @@ probabilities peak near 0.9). On such a page `minSignProb` also counts a note
 homr main gave no sign when it gave "no sign" less than 0.9: a sign may be
 there (a half-flat it does not know). `barCounts` is for the record, not a
 doubt: our model miscounts dense piano bars. `staves.keys` state its keys the way our model's
-pages do, `signatures` lists the time signatures its file states (no
-probability), `staves.firstSystems` is what our model found, and `seconds.pair`
+pages do, `signatures` lists the time signatures its file states (from 0.7.11
+with their probability and `figures`, sure only where two of the page's signatures read the same; before,
+with none), `staves.firstSystems` is what our model found, and `seconds.pair`
 is the time homr main took. `layout.json` holds our model's bar boxes for the
 lines both read as many bars on; the bars of a line they count differently
 have no box (0.7.0 left the file out when any line differed). `models.pairEncoder`
 and `models.pairDecoder` are the short hashes of homr main's staff model.
+
+A page that begins with no time signature: homr main writes one all the same,
+made up from the bars' lengths. From 0.7.11 it is taken out of `page.musicxml`
+(`staves.timeNotRead` is true): the page states no metre, as a page our model
+reads alone does. The rows' `expected` and `addsUp` still measure the bars
+against it.
 
 A page with no braced pair is read exactly as by 0.6.0: the same
 `page.musicxml` and `conf.json`, byte for byte but for the version, the model
@@ -412,6 +423,22 @@ made (`staves.systemsUntied`) and, unless homr main read the page with the same
 systems, marks every bar of the systems concerned (`bars[].untied`). A page cropped so
 that its left line is gone is cut too, and a straight stroke drawn along the left end
 still ties two systems.
+
+From 0.7.11, which staves make a system is checked before they are read (NOTICE,
+item 31; needs `--pair-homr`): a song's voice and right hand are no longer taken
+for its piano, a staff homr lost in a system of three or more is looked for, and a
+page of four voices or two pianos is read whole. `conf.json` says so
+(`staves.regrouped`, `stavesFilled`, `staffParts`), and the bars of a system with
+staves that were found and not read carry how many (`bars[].partsLeftOut`).
+Every page grouped otherwise than homr 0.7.0 groups it, or of which a line is left
+out, holds `staves.groupedTwoWays` (what happened, a list) and the same mark on every
+bar (`bars[].groupedTwoWays`): doubt them all. A page of which homr reads the same single
+staves from both groupings does not.
+
+From 0.7.11, a piano page on which homr main's reading and our model's cannot be
+compared, or whose bars do not fill their time, is delivered as homr main read it,
+no longer as our model did. It still says "first: pair model failed": doubt every
+bar (`staves.pairFailure` has the reason; NOTICE, item 32).
 
 From 0.7.6, where homr main reads a page of pairs as two parts of one staff (a
 hymn, its two staves under one line with no brace), the two parts are taken as
